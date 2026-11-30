@@ -617,7 +617,7 @@ def crop_question_single(
                         box = (
                             min(x0, wp[0]),
                             wp[1] + y_start,
-                            min(W, wp[2] + 20),
+                            min(W, wp[2] + 32),
                             min(H, wp[3] + y_start + 10),
                         )
                     else:
