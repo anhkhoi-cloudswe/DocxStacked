@@ -156,9 +156,14 @@ class JobOrchestrator:
         exam_ids: Optional[List[int]] = None,
         platform: str = "fuoverflow",
         exam_titles: Optional[Dict[str, str]] = None,
+        client_id: Optional[str] = None,
     ) -> Job:
         """Create and launch a background exam compilation job."""
         job_uuid = str(uuid.uuid4())
+        if client_id:
+            if not hasattr(self, "_job_client_ids"):
+                self._job_client_ids = {}
+            self._job_client_ids[job_uuid] = client_id
         effective_count = len(exam_ids) if exam_ids else limit
 
         async with async_session_factory() as db:
@@ -1072,8 +1077,14 @@ class JobOrchestrator:
                 })
 
                 # 2. Check Auth
+                from backend.app.modules.auth.fuexam_session_store import fuexam_session_store
+                client_id = getattr(self, "_job_client_ids", {}).get(job_id)
+                job_cookies = fuexam_session_store.get_cookies(client_id)
+                if client_id:
+                    fuexam_session_store.extend_ttl(client_id)
+                session = None
                 try:
-                    session = get_authenticated_session()
+                    session = get_authenticated_session(cookies=job_cookies)
                     is_valid = await asyncio.to_thread(_call_with_client, http_client, check_session_validity, session)
                     if not is_valid:
                         raise FuexamAuthError("Phiên đăng nhập fuexam.me đã hết hạn hoặc chưa đăng nhập.")

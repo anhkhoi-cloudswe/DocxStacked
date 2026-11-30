@@ -114,6 +114,7 @@ class Settings(BaseSettings):
 
     # Storage Paths & Data Dir Override
     DOCXSTACKED_DATA_DIR: Optional[str] = None
+    enable_fuexam_chromium_login: bool = False
     BASE_DIR: Path = BASE_DIR
     STORAGE_DIR: Path = BASE_DIR / "data"
     DATA_DIR: Path = BASE_DIR / "data"

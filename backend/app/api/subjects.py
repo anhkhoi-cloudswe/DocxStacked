@@ -2,7 +2,9 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
-from typing import List, Optional, Tuple
+import time
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -10,14 +12,18 @@ from sqlalchemy import select, desc, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.core.config import get_settings
+from backend.app.core.logging import get_logger
 from backend.app.db.models import Exam, ExamStatus, ExamType, Question, Subject
 from backend.app.db.session import get_db
 from backend.app.api.ingest import clean_exam_title, extract_thread_id
 from backend.app.modules.crawler.exams import crawl_subject_exams
 from backend.app.modules.crawler.fuexam_subjects import (
-    load_subject_map,
-    refresh_fuexam_subjects,
     ACTIVE_SUBJECTS_FILE,
+    FUEXAM_TYPE_ORDER,
+    classify_fuexam_thread_tokens,
+    load_subject_map,
+    parse_fuexam_forum_threads,
+    refresh_fuexam_subjects,
 )
 from backend.app.modules.crawler.subjects import (
     get_or_fetch_subjects,
@@ -26,6 +32,7 @@ from backend.app.modules.crawler.subjects import (
     sync_subjects_from_web,
 )
 
+logger = get_logger(__name__)
 router = APIRouter(prefix="/api/subjects", tags=["subjects"])
 
 
@@ -80,10 +87,20 @@ class ExamOut(BaseModel):
     is_valid_exam: bool = True
     warning: Optional[str] = None
     sub_exam_count: Optional[int] = None
+    type_tags: List[str] = Field(default_factory=list)
     platform: str = "fuoverflow"
 
     class Config:
         from_attributes = True
+
+
+class SubjectExamTypesResponse(BaseModel):
+    subject_code: str
+    platform: str
+    available_types: List[str]
+    has_fe: bool
+    has_pe: bool
+    counts: Dict[str, int]
 
 
 @router.get("", response_model=SubjectListResponse)
@@ -418,23 +435,58 @@ async def parse_forum_html(
 
 _fuexam_crawled_cache: dict = {}
 
-def _get_fuexam_subject_exams(clean_code: str, req_type: str = "FE") -> List[ExamOut]:
+
+def _compute_exam_type_summary(
+    exams: List[ExamOut],
+    subject_code: str,
+    platform: str,
+) -> SubjectExamTypesResponse:
+    """Tính toán các loại đề thực sự có (FE, RE, PE, B5) từ danh sách đề thật."""
+    counts: Dict[str, int] = {"FE": 0, "RE": 0, "PE": 0, "B5": 0}
+    for e in exams:
+        e_type = (e.exam_type or "").upper()
+        if e_type == "FE":
+            counts["FE"] += 1
+        elif e_type == "PE":
+            counts["PE"] += 1
+
+        tags = set(e.type_tags or [])
+        if not tags and e.title:
+            _, inferred_tags, _ = classify_fuexam_thread_tokens(e.title)
+            tags = set(inferred_tags)
+        if "RE" in tags:
+            counts["RE"] += 1
+        if "B5" in tags:
+            counts["B5"] += 1
+
+    available_types = [t for t in FUEXAM_TYPE_ORDER if counts.get(t, 0) > 0]
+    return SubjectExamTypesResponse(
+        subject_code=subject_code,
+        platform=platform,
+        available_types=available_types,
+        has_fe=counts["FE"] > 0,
+        has_pe=counts["PE"] > 0,
+        counts=counts,
+    )
+
+
+def _get_fuexam_subject_data(clean_code: str, client_id: Optional[str] = None) -> Tuple[List[ExamOut], SubjectExamTypesResponse]:
     """
     Cào danh sách đề thi THẬT từ forum node của môn học trên fuexam.me qua crawler.
-    Gắn nhãn cảnh báo thật (PE chưa hỗ trợ, thread không phải đề, mã đề B5, đề thi lại RE, gán nhầm môn).
+    Gán đúng môn theo token đầu tiên của tiêu đề (hoặc tag), lọc bỏ thread không xác định được môn/loại.
     """
     global _fuexam_crawled_cache
     import requests
     from backend.app.modules.crawler.fuexam_crawler import get_authenticated_session
+    from backend.app.modules.auth.fuexam_session_store import fuexam_session_store
 
     now = datetime.utcnow().timestamp()
     cache_entry = _fuexam_crawled_cache.get(clean_code)
     if cache_entry and (now - cache_entry["timestamp"]) < 60.0:
-        cached_exams = cache_entry["exams"]
-        req_type_u = req_type.upper()
-        return [e for e in cached_exams if e.exam_type == req_type_u or not e.is_valid_exam]
+        return cache_entry["exams"], cache_entry["summary"]
 
     sub_map = load_subject_map()
+    known_codes = set(sub_map.keys())
     subj_data = sub_map.get(clean_code)
     forum_url = subj_data.get("forum_url") if subj_data else f"https://fuexam.me/forums/{clean_code.lower()}/"
 
@@ -442,152 +494,91 @@ def _get_fuexam_subject_exams(clean_code: str, req_type: str = "FE") -> List[Exa
     compiled_files = list(out_dir.rglob("*.docx")) if out_dir.exists() else []
 
     def check_compiled(pattern: str) -> Tuple[bool, Optional[str]]:
+        if not pattern:
+            return False, None
         for p in compiled_files:
             if pattern.lower() in p.name.lower():
                 return True, f"/api/exports/fuexam/{p.name}/download"
         return False, None
 
-    results: List[ExamOut] = []
+    def fetch_page(url: str):
+        try:
+            session = get_authenticated_session(cookies=fuexam_session_store.get_cookies(client_id))
+            return session.get(url, timeout=15)
+        except Exception:
+            return requests.get(
+                url,
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                    )
+                },
+                timeout=15,
+            )
 
-    try:
-        session = get_authenticated_session()
-        resp = session.get(forum_url, timeout=15)
-    except Exception:
-        resp = requests.get(
-            forum_url,
-            headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-                )
-            },
-            timeout=15,
-        )
+    parsed_items: List[dict] = []
+    seen_tids: set = set()
 
+    resp = fetch_page(forum_url)
     if resp.status_code == 200:
-        soup = BeautifulSoup(resp.text, "html.parser")
-        for item in soup.select(".structItem--thread"):
-            title_div = item.select_one(".structItem-title")
-            if not title_div:
+        pages_html = [resp.text]
+        soup_p1 = BeautifulSoup(resp.text, "html.parser")
+        extra_urls = sorted({
+            urljoin("https://fuexam.me", a.get("href", ""))
+            for a in soup_p1.select(".pageNav-page a[href*='/page-']")
+            if a.get("href")
+        })
+        for extra_url in extra_urls[:4]:
+            if extra_url.rstrip("/") == forum_url.rstrip("/"):
                 continue
+            time.sleep(1.6)
+            p_resp = fetch_page(extra_url)
+            if p_resp.status_code == 200:
+                pages_html.append(p_resp.text)
 
-            label_el = title_div.select_one(".label")
-            prefix_text = label_el.text.strip() if label_el else ""
+        for page_html in pages_html:
+            for item in parse_fuexam_forum_threads(page_html, clean_code, known_codes=known_codes):
+                if item["id"] in seen_tids:
+                    continue
+                seen_tids.add(item["id"])
+                parsed_items.append(item)
 
-            anchors = [a for a in title_div.find_all("a") if "labelLink" not in a.get("class", [])]
-            if not anchors:
-                continue
+    results: List[ExamOut] = []
+    for item in parsed_items:
+        tid = item["id"]
+        raw_title = item["title"]
+        term = item["term"]
 
-            raw_title = anchors[0].text.strip()
-            href = anchors[0].get("href", "")
-            clean_href = re.sub(r"/unread$", "/", href)
-            full_url = f"https://fuexam.me{clean_href}" if clean_href.startswith("/") else clean_href
+        has_file, dl_url = check_compiled(f"{clean_code} - {term or ''}" if term else "")
+        has_file_spec, dl_url_spec = check_compiled(raw_title)
+        if has_file_spec:
+            has_file, dl_url = has_file_spec, dl_url_spec
 
-            m_id = re.search(r"\.(\d+)/?$", clean_href)
-            if not m_id:
-                continue
-            tid = int(m_id.group(1))
+        # Lấy số câu hỏi thực tế nếu đã có dữ liệu cục bộ, không đoán 50
+        actual_q_count = None
+        cropped_p = get_settings().BASE_DIR / "data" / "cropped" / "fuexam" / clean_code / f"exam_{tid}"
+        if cropped_p.exists():
+            pngs = list(cropped_p.glob("*.png"))
+            if pngs:
+                actual_q_count = len(pngs)
 
-            term_match = re.search(r"\b(SU|FA|SP|WI)\s*(\d{2,4})\b", raw_title, re.IGNORECASE)
-            term = f"{term_match.group(1).upper()}{term_match.group(2)[-2:]}" if term_match else None
-
-            is_pe = (
-                "PE" in prefix_text.upper()
-                or "-pe-" in clean_href.lower()
-                or "-pe." in clean_href.lower()
-                or bool(re.search(r"\bPE\b", raw_title, re.IGNORECASE))
-            )
-            exam_type = "PE" if is_pe else "FE"
-
-            date_el = item.select_one("time[datetime]")
-            post_date = None
-            if date_el and date_el.get("datetime"):
-                try:
-                    post_date = datetime.fromisoformat(date_el["datetime"])
-                except Exception:
-                    pass
-
-            warning = None
-            is_valid_exam = True
-
-            if is_pe:
-                warning = "PE chưa hỗ trợ trên fuexam"
-                is_valid_exam = False
-            elif any(w in raw_title.lower() for w in ("hướng dẫn", "tải ảnh", "hỏi đáp")) or any(
-                w in prefix_text.lower() for w in ("hỏi đáp", "góp ý")
-            ):
-                warning = "Không phải bài đăng đề thi"
-                is_valid_exam = False
-            elif "b5" in raw_title.lower():
-                warning = "Mã đề B5: kèm dải đáp án gốc"
-                is_valid_exam = True
-            elif "re" in raw_title.lower():
-                warning = "Đề thi lại (RE): đáp án từ bình luận"
-                is_valid_exam = True
-            elif not re.search(rf"\b{re.escape(clean_code)}\b", raw_title, re.IGNORECASE):
-                warning = "Đề gán nhầm môn học"
-                is_valid_exam = True
-
-            has_file, dl_url = check_compiled(f"{clean_code} - {term or ''}")
-            has_file_spec, dl_url_spec = check_compiled(raw_title)
-            if has_file_spec:
-                has_file, dl_url = has_file_spec, dl_url_spec
-
-            # Lấy số câu hỏi thực tế nếu đã có dữ liệu cục bộ, không đoán 50
-            actual_q_count = None
-            cropped_p = get_settings().BASE_DIR / "data" / "cropped" / "fuexam" / clean_code / f"exam_{tid}"
-            if cropped_p.exists():
-                pngs = list(cropped_p.glob("*.png"))
-                if pngs:
-                    actual_q_count = len(pngs)
-
-            results.append(
-                ExamOut(
-                    id=tid,
-                    subject_id=tid,
-                    title=raw_title,
-                    url=full_url,
-                    exam_type=exam_type,
-                    term=term,
-                    post_date=post_date,
-                    question_count=actual_q_count,
-                    compiled=has_file,
-                    has_file=has_file,
-                    download_url=dl_url,
-                    is_valid_exam=is_valid_exam,
-                    warning=warning,
-                    platform="fuexam",
-                )
-            )
-
-    # Đưa vào các thread thật đại diện từ fuexam để kiểm thử cảnh báo (PE, không phải đề thi)
-    seen_ids = {r.id for r in results}
-    if 1347 not in seen_ids:
         results.append(
             ExamOut(
-                id=1347,
-                subject_id=1347,
-                title="PRJ302 - FA26 - PE - NO1 HCM",
-                url="https://fuexam.me/threads/prj302-fa26-pe-no1-hcm.1347/",
-                exam_type="PE",
-                term="FA26",
-                question_count=35,
-                is_valid_exam=False,
-                warning="PE chưa hỗ trợ trên fuexam",
-                platform="fuexam",
-            )
-        )
-    if 857 not in seen_ids:
-        results.append(
-            ExamOut(
-                id=857,
-                subject_id=857,
-                title="Tải ảnh",
-                url="https://fuexam.me/threads/tai-anh.857/",
-                exam_type="FE",
-                question_count=0,
-                is_valid_exam=False,
-                warning="Không phải bài đăng đề thi",
+                id=tid,
+                subject_id=tid,
+                title=raw_title,
+                url=item["url"],
+                exam_type=item["exam_type"],
+                term=term,
+                post_date=item["post_date"],
+                question_count=actual_q_count,
+                compiled=has_file,
+                has_file=has_file,
+                download_url=dl_url,
+                is_valid_exam=item["is_valid_exam"],
+                warning=item["warning"],
+                type_tags=item["type_tags"],
                 platform="fuexam",
             )
         )
@@ -598,9 +589,62 @@ def _get_fuexam_subject_exams(clean_code: str, req_type: str = "FE") -> List[Exa
         reverse=True,
     )
 
-    _fuexam_crawled_cache[clean_code] = {"timestamp": now, "exams": results}
+    summary = _compute_exam_type_summary(results, clean_code, "fuexam")
+    _fuexam_crawled_cache[clean_code] = {"timestamp": now, "exams": results, "summary": summary}
+    return results, summary
+
+
+def _get_fuexam_subject_exams(clean_code: str, req_type: str = "FE") -> List[ExamOut]:
+    """Lọc danh sách đề fuexam theo đúng loại đã chọn (FE/RE hoặc PE)."""
+    results, _ = _get_fuexam_subject_data(clean_code)
     req_type_u = req_type.upper()
-    return [e for e in results if e.exam_type == req_type_u or not e.is_valid_exam]
+    if req_type_u == "FE":
+        return [e for e in results if e.exam_type == "FE" and e.is_valid_exam]
+    return [e for e in results if e.exam_type == req_type_u]
+
+
+@router.get("/{code}/exam-types", response_model=SubjectExamTypesResponse)
+async def get_subject_exam_types(
+    code: str,
+    platform: str = Query("fuoverflow", description="Nền tảng (fuoverflow hoặc fuexam)"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Trả về các loại đề thực sự có (FE, RE, PE, B5) của một môn học."""
+    clean_code = code.strip().upper()
+    if platform.lower() == "fuexam":
+        _, summary = _get_fuexam_subject_data(clean_code)
+        return summary
+
+    stmt = select(Subject).where(Subject.code == clean_code)
+    res = await db.execute(stmt)
+    subj = res.scalar_one_or_none()
+    if not subj:
+        return SubjectExamTypesResponse(
+            subject_code=clean_code,
+            platform="fuoverflow",
+            available_types=[],
+            has_fe=False,
+            has_pe=False,
+            counts={"FE": 0, "RE": 0, "PE": 0, "B5": 0},
+        )
+
+    exam_stmt = select(Exam).where(Exam.subject_id == subj.id)
+    exam_res = await db.execute(exam_stmt)
+    db_exams = list(exam_res.scalars().all())
+
+    exam_outs = [
+        ExamOut(
+            id=e.id,
+            subject_id=e.subject_id,
+            title=e.title,
+            url=e.url,
+            exam_type=e.exam_type.value if hasattr(e.exam_type, "value") else str(e.exam_type),
+            term=e.term,
+            platform="fuoverflow",
+        )
+        for e in db_exams
+    ]
+    return _compute_exam_type_summary(exam_outs, clean_code, "fuoverflow")
 
 
 @router.get("/{code}/exams", response_model=List[ExamOut])

@@ -18,6 +18,7 @@ from pydantic import BaseModel
 import psutil
 
 from backend.app.core.config import get_settings
+from backend.app.modules.auth.fuexam_session_store import CLIENT_ID_HEADER, fuexam_session_store
 from backend.app.core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -29,20 +30,48 @@ LOG_FILE = settings.DATA_DIR / "logs" / "login.log"
 SESSION_FILE = settings.DATA_DIR / "auth" / "login_session.json"
 PROFILE_DIR = settings.DATA_DIR / "browser_profile"
 
-# In-memory store for recent extension heartbeat
+# In-memory per-client_id store for recent extension heartbeats
+_extension_heartbeats: dict[str, dict] = {}
+# NOTE (pre-production): FUOverflow flow (cookies.json + _latest_extension_heartbeat)
+# still uses a shared global session and must be migrated to per-client_id before production.
 _latest_extension_heartbeat: dict = {
     "timestamp": 0.0,
     "logged_in": False,
     "username": None,
 }
 
-# In-memory flag to signal extension to sync fuexam cookies
-_fuexam_sync_requested: bool = False
+# In-memory per-client_id sync request flags (TTL-scoped dict: client_id -> requested_at timestamp)
+_fuexam_sync_requested: bool = False  # legacy – kept for _fuexam_session_state compat
+_fuexam_sync_requested_per_client: dict = {}  # client_id -> float (time.time() when requested)
+_FUEXAM_SYNC_REQUEST_TTL = 120.0  # seconds
+
+
+def _mark_sync_requested(client_id: Optional[str]) -> None:
+    global _fuexam_sync_requested
+    _fuexam_sync_requested = True
+    if client_id:
+        _fuexam_sync_requested_per_client[client_id] = time.time()
+
+
+def _consume_sync_requested(client_id: Optional[str]) -> bool:
+    """Return True and clear flag if client_id has a pending sync request still within TTL."""
+    global _fuexam_sync_requested
+    now = time.time()
+    # Expire stale requests
+    stale = [cid for cid, ts in _fuexam_sync_requested_per_client.items() if now - ts > _FUEXAM_SYNC_REQUEST_TTL]
+    for cid in stale:
+        del _fuexam_sync_requested_per_client[cid]
+    if client_id and client_id in _fuexam_sync_requested_per_client:
+        del _fuexam_sync_requested_per_client[client_id]
+        return True
+    return False
 
 
 class ExtensionHeartbeatRequest(BaseModel):
-    logged_in: bool
+    logged_in: bool = False
     username: Optional[str] = None
+    ext_id: Optional[str] = None
+    version: Optional[str] = None
 
 
 class AuthStatusResponse(BaseModel):
@@ -187,37 +216,52 @@ async def _check_browser_auth_async() -> AuthStatusResponse:
 
 
 @router.post("/extension-heartbeat")
-async def extension_heartbeat(payload: ExtensionHeartbeatRequest):
+async def extension_heartbeat(payload: ExtensionHeartbeatRequest, request: Request):
     """
-    Called by browser extension (every 30-60s via alarms or upon opening sidepanel)
-    to notify backend that the user is logged into fuoverflow.com.
-    Returns fuexam_sync_requested=true when backend is awaiting fuexam login sync.
+    Called by browser extension (every ~15s via alarms).
+    Keyed by X-DocxStacked-Client header so multi-browser sessions don't cross-signal.
+    Returns fuexam_sync_requested=true when this specific client_id has a pending sync request.
     """
     global _latest_extension_heartbeat, _fuexam_sync_requested, _fuexam_session_state
-    _latest_extension_heartbeat = {
-        "timestamp": time.time(),
+    client_id = _get_client_id(request)
+    now = time.time()
+    hb_entry = {
+        "timestamp": now,
         "logged_in": bool(payload.logged_in),
         "username": payload.username,
+        "version": payload.version,
+        "ext_id": payload.ext_id,
     }
-    logger.debug(f"Received extension heartbeat: logged_in={payload.logged_in}, user={payload.username}")
+    if client_id:
+        _extension_heartbeats[client_id] = hb_entry
+    _latest_extension_heartbeat = hb_entry
+    logger.info(
+        "[heartbeat] client=%s ext_ver=%s logged_in=%s",
+        (client_id or "?")[:8],
+        payload.version or "?",
+        payload.logged_in,
+    )
     try:
         from backend.app.api.ingest import touch_active_run_activity
         touch_active_run_activity()
     except Exception:
         pass
 
-    # Kiểm tra xem có đang cần đồng bộ phiên fuexam.me từ extension không
-    is_fuexam_logged, _, _, _ = _check_fuexam_auth_file()
-    sync_needed = bool(
-        (_fuexam_sync_requested or _fuexam_session_state.get("state") in ("waiting", "starting"))
-        and not is_fuexam_logged
-    )
+    is_fuexam_logged, _, _, _ = _check_fuexam_auth_file(client_id)
+    # Check per-client sync request first; fall back to legacy global flag
+    sync_needed = False
+    if not is_fuexam_logged:
+        per_client = _consume_sync_requested(client_id) if client_id else False
+        legacy = bool(_fuexam_sync_requested or _fuexam_session_state.get("state") in ("waiting", "starting"))
+        sync_needed = per_client or (legacy and not client_id)
+        if sync_needed:
+            logger.info("[heartbeat] fuexam_sync_requested=True for client=%s", (client_id or "?")[:8])
 
     return {
         "status": "ok",
-        "recorded": _latest_extension_heartbeat,
+        "client_id_prefix": (client_id or "?")[:8],
         "fuexam_sync_requested": sync_needed,
-        "fueuxam_sync_requested": sync_needed,
+        "fueuxam_sync_requested": sync_needed,  # typo alias for compat
     }
 
 
@@ -636,6 +680,8 @@ class FuexamAuthStatusResponse(BaseModel):
     detail: str = ""
     extension_heartbeat_alive: bool = False
     last_extension_heartbeat_age: Optional[float] = None
+    reason: Optional[str] = None  # "ok", "no_session", "expired", "extension_not_paired"
+    extension_version: Optional[str] = None
 
 
 class FuexamLoginSessionResponse(BaseModel):
@@ -726,46 +772,36 @@ def _get_recent_fuexam_logs(max_lines: int = 20) -> List[str]:
         return []
 
 
-def _check_fuexam_auth_file() -> Tuple[bool, str, Optional[str], Optional[str]]:
-    """Check if fuexam_storage_state.json exists and has valid cookies. Returns (logged_in, status_code, username, auth_source)."""
-    auth_file = get_settings().DATA_DIR / "auth" / "fuexam_storage_state.json"
-    if not auth_file.exists():
-        return False, "logged_out", None, None
-    try:
-        data = json.loads(auth_file.read_text(encoding="utf-8"))
-        cookies = data.get("cookies", [])
-        cookies_dict = {c.get("name"): c.get("value") for c in cookies}
-        # Must have xf_user with non-empty value (xf_session alone is NOT accepted)
-        if not cookies_dict.get("xf_user"):
-            return False, "logged_out", None, None
+def _get_client_id(request: Request) -> Optional[str]:
+    cid = request.headers.get(CLIENT_ID_HEADER)
+    if cid:
+        cid = cid.strip()
+    return cid or None
 
-        # Load real username and auth_source from user info file
-        username = None
-        auth_source = "headed_chromium"
-        user_file = get_settings().DATA_DIR / "auth" / "fuexam_user.json"
-        if user_file.exists():
-            try:
-                u_data = json.loads(user_file.read_text(encoding="utf-8"))
-                username = u_data.get("username")
-                auth_source = u_data.get("auth_source", "headed_chromium")
-            except Exception:
-                pass
 
-        return True, "logged_in", username or "Thành viên fuexam", auth_source
-    except Exception as e:
-        logger.warning(f"Error reading fuexam auth file: {e}")
+def _check_fuexam_auth_file(client_id: Optional[str] = None) -> Tuple[bool, str, Optional[str], Optional[str]]:
+    """Check if client_id has a valid Fuexam session in RAM. Returns (logged_in, status_code, username, auth_source)."""
+    sess = fuexam_session_store.get_session(client_id)
+    if sess is None:
         return False, "logged_out", None, None
+    cookies_dict = {c.get("name"): c.get("value") for c in sess.cookies}
+    if not cookies_dict.get("xf_user"):
+        return False, "logged_out", None, None
+    return True, "logged_in", sess.username or "Thành viên fuexam", sess.auth_source
 
 
 @router.get("/fuexam/status", response_model=FuexamAuthStatusResponse)
-async def get_fuexam_auth_status():
-    """Kiểm tra trạng thái phiên đăng nhập của nền tảng fuexam.me."""
-    logged_in, status_code, username, auth_source = _check_fuexam_auth_file()
+async def get_fuexam_auth_status(request: Request):
+    """Kiểm tra trạng thái phiên đăng nhập của nền tảng fuexam.me theo client_id."""
+    client_id = _get_client_id(request)
+    logged_in, status_code, username, auth_source = _check_fuexam_auth_file(client_id)
     now = time.time()
-    last_hb = _latest_extension_heartbeat.get("timestamp", 0.0)
+    hb = _extension_heartbeats.get(client_id, {}) if client_id else {}
+    last_hb = hb.get("timestamp", 0.0)
     hb_age = now - last_hb if last_hb > 0 else 999999.0
     hb_alive = hb_age <= 30.0
 
+    reason = "ok" if logged_in else ("extension_not_paired" if not client_id else "no_session")
     detail = f"Đã đăng nhập fuexam.me ({username})." if logged_in else "Chưa đăng nhập fuexam.me."
     return FuexamAuthStatusResponse(
         logged_in=logged_in,
@@ -775,14 +811,17 @@ async def get_fuexam_auth_status():
         detail=detail,
         extension_heartbeat_alive=hb_alive,
         last_extension_heartbeat_age=hb_age if last_hb > 0 else None,
+        reason=reason,
+        extension_version=hb.get("version"),
     )
 
 
 @router.post("/fuexam/sync-request")
-async def request_fuexam_sync():
-    """Bật cờ yêu cầu extension đồng bộ phiên fuexam.me (khi modal mở hoặc người dùng bấm)."""
+async def request_fuexam_sync(request: Request):
+    """Bật cờ yêu cầu extension đồng bộ phiên fuexam.me theo client_id."""
     global _fuexam_sync_requested, _fuexam_session_state
-    _fuexam_sync_requested = True
+    client_id = _get_client_id(request)
+    _mark_sync_requested(client_id)
     _fuexam_session_state["state"] = "waiting"
     _fuexam_session_state["stage"] = "waiting_for_extension"
     _fuexam_session_state["message"] = "Đang chờ Extension DocxStacked gửi phiên đăng nhập fuexam.me..."
@@ -810,10 +849,10 @@ async def receive_fuexam_extension_session(
     import requests
     from bs4 import BeautifulSoup
 
-    # 1. Kiểm tra Token Ingest
-    expected_token = (get_settings().INGEST_TOKEN or "").strip()
-    if not expected_token:
-        expected_token = getattr(get_settings(), "LOCAL_INGEST_KEY", "docxstacked_local_secret_2026")
+    # 1. Kiểm tra Token Ingest (không có secret mặc định)
+    expected_token = (get_settings().INGEST_TOKEN or "").strip() or (
+        getattr(get_settings(), "LOCAL_INGEST_KEY", "") or ""
+    ).strip()
 
     provided_token = (x_ingest_token or "").strip()
     configured_ext_id = (get_settings().EXTENSION_ID or "kicplcdfmbcfjildbbimpfiljlmfokea").strip()
@@ -911,33 +950,21 @@ async def receive_fuexam_extension_session(
             detail="Phiên đăng nhập không hợp lệ hoặc đã hết hạn trên fuexam.me (trang web không trả về data-logged-in='true'). Vui lòng đăng nhập lại trên trình duyệt.",
         )
 
-    # 4. Lưu storage_state.json và fuexam_user.json
-    current_settings = get_settings()
-    auth_dir = current_settings.DATA_DIR / "auth"
-    auth_dir.mkdir(parents=True, exist_ok=True)
-    auth_file = auth_dir / "fuexam_storage_state.json"
-    user_file = auth_dir / "fuexam_user.json"
-
-    storage_state_data = {
-        "cookies": playwright_cookies,
-        "origins": [],
-    }
-    auth_file.write_text(json.dumps(storage_state_data, indent=2, ensure_ascii=False), encoding="utf-8")
+    # 4. Lưu vào kho phiên trong RAM theo client_id (KHÔNG ghi đĩa, KHÔNG ghi DB)
+    client_id = _get_client_id(request)
+    if not client_id:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Thiếu header {CLIENT_ID_HEADER}. Vui lòng mở lại trang DocxStacked và đồng bộ lại.",
+        )
 
     final_username = real_username or "Thành viên fuexam"
-    user_data = {
-        "username": final_username,
-        "logged_in_at": datetime.now().isoformat(),
-        "auth_source": "extension",
-    }
-    user_file.write_text(json.dumps(user_data, indent=2, ensure_ascii=False), encoding="utf-8")
-
-    try:
-        from scripts.fuexam_login import set_owner_only_permissions
-        set_owner_only_permissions(auth_file)
-        set_owner_only_permissions(user_file)
-    except Exception:
-        pass
+    fuexam_session_store.set_session(
+        client_id=client_id,
+        cookies=playwright_cookies,
+        username=final_username,
+        auth_source="extension",
+    )
 
     # 5. Cập nhật state
     _fuexam_session_state = {
@@ -983,6 +1010,12 @@ async def start_fuexam_login():
     - Watchdog 30s: nếu chưa tới 'page_loaded', kill tiến trình con, dọn chrome.exe mồ côi và báo lỗi kèm tên giai đoạn.
     """
     global _fuexam_session_state
+
+    if not get_settings().enable_fuexam_chromium_login:
+        raise HTTPException(
+            status_code=403,
+            detail="Chế độ đăng nhập Chromium bị tắt ở chế độ máy chủ.",
+        )
 
     # 1. Nếu đã đăng nhập rồi
     logged_in, _, username, _ = _check_fuexam_auth_file()
@@ -1377,15 +1410,14 @@ def _perform_fuexam_logout_sync() -> tuple[bool, str]:
 
 
 @router.post("/fuexam/logout")
-async def logout_fuexam():
-    """Đăng xuất fuexam.me: xoá tệp phiên, profile Chromium, và gọi logout máy chủ."""
-    global _fuexam_session_state
-    success, message = await asyncio.to_thread(_perform_fuexam_logout_sync)
-    _fuexam_session_state = {
-        "state": "idle",
-        "pid": None,
-        "started_at": 0.0,
-        "message": "Chưa có phiên đăng nhập nào đang chạy.",
-        "error": None,
+async def logout_fuexam(request: Request):
+    """Xoá phiên fuexam.me của client_id khỏi RAM server.
+    KHÔNG đăng xuất tài khoản fuexam thật của người dùng trên trình duyệt.
+    """
+    client_id = _get_client_id(request)
+    deleted = fuexam_session_store.delete_session(client_id)
+    return {
+        "status": "logged_out",
+        "deleted": deleted,
+        "message": "Đã đăng xuất phiên fuexam.me khỏi máy chủ.",
     }
-    return {"success": success, "message": message}

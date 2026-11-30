@@ -1,5 +1,7 @@
 import React, { useEffect, useState, useRef } from 'react';
 import type { FuexamLoginStatus, FuexamLoginSession, FuexamAuthStatus } from '../types';
+import { getClientId } from '../utils/clientId';
+import { useExtensionSync } from '../utils/useExtensionSync';
 
 interface FuexamLoginModalProps {
   isOpen: boolean;
@@ -101,7 +103,7 @@ export const FuexamLoginModal: React.FC<FuexamLoginModalProps> = ({
         setSaveExtIdMsg('Đã lưu Chrome Extension ID thành công! Đang kích hoạt kết nối...');
         setTimeout(() => {
           setSaveExtIdMsg(null);
-          triggerDirectExtensionSync(newId);
+          void runSync();
         }, 800);
       }
     } catch (err) {
@@ -111,53 +113,27 @@ export const FuexamLoginModal: React.FC<FuexamLoginModalProps> = ({
     }
   };
 
-  // Direct extension sync via externally_connectable
-  const [isSyncingDirectly, setIsSyncingDirectly] = useState<boolean>(false);
-  const [syncFeedback, setSyncFeedback] = useState<string | null>(null);
+  // Page-driven PING -> PAIR -> SYNC -> VERIFY flow
+  const effectiveExtId = currentExtId || 'kicplcdfmbcfjildbbimpfiljlmfokea';
+  const { state: syncState, run: runSync, reset: resetSync } = useExtensionSync(effectiveExtId);
 
-  const triggerDirectExtensionSync = (targetExtId?: string) => {
-    const extId = targetExtId || currentExtId;
-    if (!extId) {
-      setSyncFeedback('Chưa có Extension ID. Vui lòng nhập ID ở trên hoặc trong Cài đặt.');
-      return;
-    }
-    setIsSyncingDirectly(true);
-    setSyncFeedback('Đang gửi yêu cầu trực tiếp tới extension...');
-    fetch('/api/auth/fuexam/sync-request', { method: 'POST' }).catch(() => {});
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
 
-    if (typeof (window as any).chrome !== 'undefined' && (window as any).chrome?.runtime?.sendMessage) {
-      try {
-        (window as any).chrome.runtime.sendMessage(
-          extId,
-          { type: 'SYNC_FUEXAM_SESSION' },
-          (response: any) => {
-            setIsSyncingDirectly(false);
-            if ((window as any).chrome?.runtime?.lastError) {
-              setSyncFeedback('Chờ backend nhận phiên từ heartbeat...');
-              setTimeout(() => setSyncFeedback(null), 3000);
-              return;
-            }
-            if (response && response.ok) {
-              sendModalMetric('success', 'direct_extension', response.username);
-              setSuccessUsername(response.username || 'Thành viên');
-              setTimeout(() => onSuccess(), 800);
-            } else if (response && response.message) {
-              setSyncFeedback(response.message);
-              setTimeout(() => setSyncFeedback(null), 4000);
-            }
-          }
-        );
-      } catch (e: any) {
-        setIsSyncingDirectly(false);
-        setSyncFeedback('Lỗi gọi extension.');
-        setTimeout(() => setSyncFeedback(null), 3000);
-      }
-    } else {
-      setIsSyncingDirectly(false);
-      setSyncFeedback('Trình duyệt chưa hỗ trợ chrome.runtime hoặc chưa nạp extension.');
-      setTimeout(() => setSyncFeedback(null), 3000);
+  useEffect(() => {
+    if (isOpen && syncState.success && syncState.username && !successUsername) {
+      sendModalMetric('success', 'direct_extension', syncState.username);
+      setSuccessUsername(syncState.username);
+      const t = window.setTimeout(() => onSuccess(), 800);
+      return () => window.clearTimeout(t);
     }
-  };
+  }, [isOpen, syncState.success, syncState.username, successUsername, onSuccess]);
 
   const pollTimerRef = useRef<any>(null);
   const secondsTimerRef = useRef<any>(null);
@@ -168,6 +144,7 @@ export const FuexamLoginModal: React.FC<FuexamLoginModalProps> = ({
       sendModalMetric('closed', 'modal_closed');
       if (pollTimerRef.current) clearInterval(pollTimerRef.current);
       if (secondsTimerRef.current) clearInterval(secondsTimerRef.current);
+      resetSync();
       setSuccessUsername(null);
       setSecondsOpen(0);
       setShowExtensionWarning(false);
@@ -181,8 +158,8 @@ export const FuexamLoginModal: React.FC<FuexamLoginModalProps> = ({
     modalOpenTimeRef.current = Date.now();
     metricSentRef.current = false;
 
-    // 1. Trigger direct extension sync via externally_connectable & notify backend
-    triggerDirectExtensionSync();
+    // 1. Run page-driven PING -> PAIR -> SYNC -> VERIFY flow
+    void runSync();
 
     // 2. Start seconds timer for 30s extension heartbeat warning
     setSecondsOpen(0);
@@ -196,10 +173,10 @@ export const FuexamLoginModal: React.FC<FuexamLoginModalProps> = ({
       });
     }, 1000);
 
-    // 3. Status polling loop (check auth status & chromium session status)
+    // 3. Status polling loop — only poll /api/auth/fuexam/status (extension-only mode)
+    // /api/auth/fuexam/login/status is for Chromium headed login which is disabled in production.
     const checkStatus = async () => {
       try {
-        // A. Check if valid auth is detected (from extension sync or chromium)
         const authRes = await fetch('/api/auth/fuexam/status');
         if (authRes.ok) {
           const authData: FuexamAuthStatus = await authRes.json();
@@ -218,35 +195,7 @@ export const FuexamLoginModal: React.FC<FuexamLoginModalProps> = ({
             return;
           }
         }
-
-        // B. Check advanced Chromium session status if active
-        const sessionRes = await fetch('/api/auth/fuexam/login/status');
-        if (sessionRes.ok) {
-          const session: FuexamLoginSession = await sessionRes.json();
-          if (session.recent_logs) {
-            setRecentLogs(session.recent_logs);
-          }
-          if (session.state === 'success' || session.state === 'authenticated') {
-            sendModalMetric('success', 'chromium_headed', session.message);
-            setSuccessUsername(session.message || 'Thành viên');
-            setTimeout(() => {
-              onSuccess();
-            }, 1000);
-          } else if (session.state === 'waiting') {
-            setChromiumState('waiting');
-            setChromiumMessage(session.message || 'Hãy đăng nhập trong cửa sổ vừa mở.');
-          } else if (session.state === 'starting') {
-            setChromiumState('starting');
-            setChromiumMessage(session.message || 'Đang khởi động cửa sổ Chromium...');
-          } else if (session.state === 'timeout') {
-            setChromiumState('timeout');
-            setChromiumMessage(session.message || 'Quá thời hạn chờ 5 phút.');
-          } else if (session.state === 'failed' || session.state === 'error') {
-            setChromiumState('failed');
-            setChromiumError(session.error || session.message || 'Tiến trình đăng nhập thất bại.');
-          }
-        }
-      } catch (e) {
+      } catch (_e) {
         // network or server starting
       }
     };
@@ -258,13 +207,13 @@ export const FuexamLoginModal: React.FC<FuexamLoginModalProps> = ({
       if (pollTimerRef.current) clearInterval(pollTimerRef.current);
       if (secondsTimerRef.current) clearInterval(secondsTimerRef.current);
     };
-  }, [isOpen, onSuccess]);
+  }, [isOpen, onSuccess, runSync, resetSync]);
 
-  // Tab visibility listener: trigger sync-request & check status immediately when user returns to tab
+  // Tab visibility listener: trigger sync & check status immediately when user returns to tab
   useEffect(() => {
     const handleVisibility = () => {
       if (document.visibilityState === 'visible' && isOpen) {
-        triggerDirectExtensionSync();
+        void runSync();
         fetch('/api/auth/fuexam/status')
           .then((r) => (r.ok ? r.json() : null))
           .then((data: FuexamAuthStatus | null) => {
@@ -281,7 +230,7 @@ export const FuexamLoginModal: React.FC<FuexamLoginModalProps> = ({
     return () => {
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [isOpen, onSuccess]);
+  }, [isOpen, onSuccess, runSync]);
 
   // Primary Action: Open fuexam.me/login in user's default browser
   const handleOpenBrowserLogin = () => {
@@ -568,39 +517,53 @@ export const FuexamLoginModal: React.FC<FuexamLoginModalProps> = ({
             <div
               data-testid="extension-sync-status"
               style={{
-                backgroundColor: 'var(--bg-subtle, #f8fafc)',
-                border: '1px solid var(--border-subtle, #e2e8f0)',
+                backgroundColor: syncState.done && !syncState.success ? '#fef2f2' : 'var(--bg-subtle, #f8fafc)',
+                border: syncState.done && !syncState.success ? '1px solid #fecaca' : '1px solid var(--border-subtle, #e2e8f0)',
                 borderRadius: '6px',
                 padding: '14px',
-                marginBottom: '20px',
+                marginBottom: '16px',
                 display: 'flex',
                 alignItems: 'center',
                 gap: '12px',
               }}
             >
-              <div
-                style={{
-                  width: '20px',
-                  height: '20px',
-                  border: '2.5px solid #cbd5e1',
-                  borderTopColor: '#b45309',
-                  borderRadius: '50%',
-                  animation: 'spin 1s linear infinite',
-                  flexShrink: 0,
-                }}
-              />
+              {syncState.running ? (
+                <div
+                  style={{
+                    width: '20px',
+                    height: '20px',
+                    border: '2.5px solid #cbd5e1',
+                    borderTopColor: '#b45309',
+                    borderRadius: '50%',
+                    animation: 'spin 1s linear infinite',
+                    flexShrink: 0,
+                  }}
+                />
+              ) : (
+                <span style={{ fontSize: '16px', fontWeight: 700, color: syncState.success ? '#16a34a' : '#dc2626', flexShrink: 0 }}>
+                  {syncState.success ? '✓' : '✗'}
+                </span>
+              )}
               <div style={{ fontSize: '13px', color: 'var(--text-secondary, #475569)', lineHeight: 1.4 }}>
-                <strong>Đang chờ đồng bộ phiên ({secondsOpen}s):</strong> Mở tab fuexam.me đăng nhập, modal sẽ tự động phát hiện và đóng lại.
-                {syncFeedback && (
-                  <div style={{ marginTop: '4px', fontSize: '12px', color: '#b45309', fontWeight: 500 }}>
-                    {syncFeedback}
-                  </div>
+                {syncState.running ? (
+                  <>
+                    <strong>Đang đồng bộ phiên ({secondsOpen}s):</strong> Đang kết nối extension (PING → Ghép đôi → Đồng bộ)…
+                  </>
+                ) : syncState.done && !syncState.success ? (
+                  <>
+                    <strong style={{ color: '#991b1b' }}>Chưa đồng bộ được phiên:</strong>{' '}
+                    <span style={{ color: '#991b1b' }}>{syncState.error || 'Extension không phản hồi.'}</span>
+                  </>
+                ) : (
+                  <>
+                    <strong>Đang chờ đồng bộ phiên ({secondsOpen}s):</strong> Mở tab fuexam.me đăng nhập rồi bấm &ldquo;Đồng bộ ngay&rdquo;.
+                  </>
                 )}
               </div>
             </div>
 
             {/* Primary Action Button & Fast Sync (Requirement 3) */}
-            <div style={{ display: 'flex', gap: '10px', justifyContent: 'flex-end', flexWrap: 'wrap', marginBottom: '20px' }}>
+            <div style={{ display: 'flex', gap: '10px', justifyContent: 'flex-end', flexWrap: 'wrap', marginBottom: '16px' }}>
               <button
                 type="button"
                 onClick={() => {
@@ -622,8 +585,8 @@ export const FuexamLoginModal: React.FC<FuexamLoginModalProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => triggerDirectExtensionSync()}
-                disabled={isSyncingDirectly}
+                onClick={() => void runSync()}
+                disabled={syncState.running}
                 data-testid="btn-sync-now"
                 style={{
                   padding: '9px 16px',
@@ -633,13 +596,13 @@ export const FuexamLoginModal: React.FC<FuexamLoginModalProps> = ({
                   backgroundColor: 'rgba(217, 119, 6, 0.08)',
                   border: '1px solid rgba(217, 119, 6, 0.3)',
                   borderRadius: '5px',
-                  cursor: isSyncingDirectly ? 'wait' : 'pointer',
+                  cursor: syncState.running ? 'wait' : 'pointer',
                   display: 'inline-flex',
                   alignItems: 'center',
                   gap: '6px',
                 }}
               >
-                <span>{isSyncingDirectly ? 'Đang đồng bộ...' : 'Đồng bộ ngay'}</span>
+                <span>{syncState.running ? 'Đang đồng bộ...' : 'Đồng bộ ngay'}</span>
               </button>
               <button
                 type="button"
@@ -662,6 +625,69 @@ export const FuexamLoginModal: React.FC<FuexamLoginModalProps> = ({
                 <span>Mở fuexam.me/login trong trình duyệt của bạn (tab mới)</span>
               </button>
             </div>
+
+            {/* Collapsed Diagnostics Section: Connection Diagnostics */}
+            <details
+              data-testid="connection-diagnostics"
+              style={{
+                borderTop: '1px solid var(--border-subtle, #e2e8f0)',
+                paddingTop: '12px',
+                marginTop: '8px',
+                marginBottom: '8px',
+              }}
+            >
+              <summary
+                data-testid="summary-connection-diagnostics"
+                style={{
+                  fontSize: '12px',
+                  color: 'var(--text-muted, #64748b)',
+                  cursor: 'pointer',
+                  userSelect: 'none',
+                  fontWeight: 500,
+                }}
+              >
+                Chẩn đoán kết nối (thu gọn mặc định)
+              </summary>
+              <div
+                style={{
+                  backgroundColor: 'var(--bg-subtle, #f8fafc)',
+                  border: '1px solid var(--border-subtle, #e2e8f0)',
+                  borderRadius: '6px',
+                  padding: '12px',
+                  marginTop: '8px',
+                  fontSize: '12px',
+                  lineHeight: 1.5,
+                }}
+              >
+                <div style={{ color: '#475569', marginBottom: '8px', fontFamily: 'var(--font-mono, monospace)' }}>
+                  client_id trang: <strong>{getClientId().slice(0, 8)}</strong> · extId: <strong>{effectiveExtId.slice(0, 8)}…</strong>
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  {syncState.steps.map((step) => {
+                    const icon =
+                      step.status === 'ok' ? '✓' :
+                      step.status === 'fail' ? '✗' :
+                      step.status === 'running' ? '⟳' :
+                      step.status === 'skip' ? '—' : '·';
+                    const color =
+                      step.status === 'ok' ? '#16a34a' :
+                      step.status === 'fail' ? '#dc2626' :
+                      step.status === 'running' ? '#b45309' : '#64748b';
+                    return (
+                      <div key={step.key} data-testid={`diag-step-${step.key}`} style={{ display: 'flex', gap: '8px', alignItems: 'flex-start' }}>
+                        <span style={{ color, fontWeight: 700, width: '14px', textAlign: 'center', flexShrink: 0 }}>{icon}</span>
+                        <div>
+                          <span style={{ fontWeight: 600, color: '#0f172a' }}>{step.label}:</span>{' '}
+                          <span style={{ color: step.status === 'fail' ? '#991b1b' : '#475569' }}>
+                            {step.detail || (step.status === 'pending' ? 'Chờ' : '')}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </details>
 
             {/* Collapsed Advanced Section: Chromium Launcher (Requirement 5) */}
             <details

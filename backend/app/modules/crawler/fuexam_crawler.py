@@ -571,25 +571,19 @@ class FuexamHttpClient:
         raise FuexamRequestError("Lỗi không xác định khi tải dữ liệu fuexam.", url=clean_url)
 
 
-def get_authenticated_session() -> requests.Session:
-    """Khởi tạo requests.Session mang cookie phiên từ storage_state."""
-    if not AUTH_FILE.exists():
+def get_authenticated_session(cookies: Optional[List[Dict[str, Any]]] = None) -> requests.Session:
+    """Khởi tạo requests.Session mang cookie phiên từ bộ nhớ (RAM)."""
+    if not cookies:
         raise AuthenticationRequiredError(
-            "Cần đăng nhập fuexam.me: Không tìm thấy data/auth/fuexam_storage_state.json. "
-            "Vui lòng mở Dashboard để đăng nhập hoặc chạy cửa sổ Chromium: python scripts/fuexam_login.py"
+            "Cần đăng nhập fuexam.me: Không có phiên hợp lệ trong bộ nhớ. "
+            "Vui lòng đồng bộ phiên fuexam.me từ Extension trên trình duyệt."
         )
 
-    try:
-        state = json.loads(AUTH_FILE.read_text(encoding="utf-8"))
-    except Exception as e:
-        raise AuthenticationRequiredError(f"Tệp phiên bị lỗi không thể đọc: {e}")
-
-    cookies = state.get("cookies", [])
     cookies_map = {c.get("name"): c.get("value") for c in cookies}
     # Điều kiện bắt buộc: phải có cookie xf_user (không chấp nhận chỉ xf_session)
     if not cookies_map.get("xf_user"):
         raise AuthenticationRequiredError(
-            "Cần đăng nhập fuexam.me: Không có cookie 'xf_user' hợp lệ trong tệp phiên (không chấp nhận chỉ xf_session)."
+            "Cần đăng nhập fuexam.me: Không có cookie 'xf_user' hợp lệ trong phiên (không chấp nhận chỉ xf_session)."
         )
 
     session = requests.Session()

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 
 interface FuoverflowLoginModalProps {
   isOpen: boolean;
@@ -15,6 +15,26 @@ export const FuoverflowLoginModal: React.FC<FuoverflowLoginModalProps> = ({
   onClose,
   lastFailureReason,
 }) => {
+  const [checkTimedOut, setCheckTimedOut] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen || gateState !== 'checking') {
+      setCheckTimedOut(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setCheckTimedOut(true), 15000);
+    return () => window.clearTimeout(timer);
+  }, [isOpen, gateState]);
+
+  useEffect(() => {
+    if (!isOpen || !onClose) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
+
   if (!isOpen || gateState === 'logged_in') return null;
 
   return (
@@ -22,11 +42,14 @@ export const FuoverflowLoginModal: React.FC<FuoverflowLoginModalProps> = ({
       role="dialog"
       aria-modal="true"
       data-testid="fuoverflow-login-modal"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && onClose) onClose();
+      }}
       style={{
         position: 'fixed',
         inset: 0,
         backgroundColor: 'rgba(15, 23, 42, 0.65)',
-        zIndex: 1000,
+        zIndex: 40,
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
@@ -78,20 +101,48 @@ export const FuoverflowLoginModal: React.FC<FuoverflowLoginModalProps> = ({
 
         {gateState === 'checking' && (
           <div style={{ textAlign: 'center', padding: '16px 0' }}>
-            <div
-              style={{
-                width: '32px',
-                height: '32px',
-                border: '3px solid #e2e8f0',
-                borderTopColor: 'var(--primary, #0284c7)',
-                borderRadius: '50%',
-                margin: '0 auto 12px auto',
-                animation: 'spin 1s linear infinite',
-              }}
-            />
-            <p style={{ fontSize: '13px', color: 'var(--text-secondary, #475569)', margin: 0 }}>
-              Đang xác minh tín hiệu từ Extension DocxStacked và diễn đàn fuoverflow.com...
-            </p>
+            {!checkTimedOut ? (
+              <>
+                <div
+                  style={{
+                    width: '32px',
+                    height: '32px',
+                    border: '3px solid #e2e8f0',
+                    borderTopColor: 'var(--primary, #0284c7)',
+                    borderRadius: '50%',
+                    margin: '0 auto 12px auto',
+                    animation: 'spin 1s linear infinite',
+                  }}
+                />
+                <p style={{ fontSize: '13px', color: 'var(--text-secondary, #475569)', margin: 0 }}>
+                  Đang xác minh tín hiệu từ Extension DocxStacked và diễn đàn fuoverflow.com...
+                </p>
+              </>
+            ) : (
+              <p style={{ fontSize: '13px', color: '#b91c1c', margin: 0 }}>
+                Hết thời gian chờ (15 giây). Extension chưa phản hồi hoặc chưa được bật.
+              </p>
+            )}
+            <div style={{ display: 'flex', justifyContent: 'center', gap: '8px', marginTop: '14px' }}>
+              {checkTimedOut && (
+                <button
+                  type="button"
+                  onClick={() => { setCheckTimedOut(false); onCheckAgain(); }}
+                  style={{ padding: '6px 14px', borderRadius: '6px', border: 'none', backgroundColor: '#0284c7', color: '#fff', cursor: 'pointer', fontSize: '13px' }}
+                >
+                  Thử lại
+                </button>
+              )}
+              {onClose && (
+                <button
+                  type="button"
+                  onClick={onClose}
+                  style={{ padding: '6px 14px', borderRadius: '6px', border: '1px solid #cbd5e1', backgroundColor: '#fff', color: '#334155', cursor: 'pointer', fontSize: '13px' }}
+                >
+                  Đóng
+                </button>
+              )}
+            </div>
           </div>
         )}
 

@@ -1,7 +1,18 @@
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from backend.app.modules.auth.fuexam_session_store import CLIENT_ID_HEADER
+
+_job_owners: dict[str, str] = {}
+
+
+def _require_job_owner(job_id: str, request: Request) -> None:
+    owner = _job_owners.get(job_id)
+    if owner is not None:
+        req_cid = (request.headers.get(CLIENT_ID_HEADER) or "").strip()
+        if req_cid != owner:
+            raise HTTPException(status_code=403, detail="Không có quyền truy cập job của phiên khác.")
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select, desc
@@ -115,11 +126,12 @@ async def list_recent_jobs(
 
 
 @router.post("", response_model=JobResponse)
-async def create_job(payload: JobCreateRequest):
+async def create_job(payload: JobCreateRequest, request: Request):
     """Start a new exam compilation job. Enforces live authentication verification before job creation."""
+    client_id = (request.headers.get(CLIENT_ID_HEADER) or "").strip() or None
     if payload.platform.lower() == "fuexam":
         from backend.app.api.auth import _check_fuexam_auth_file
-        logged_in, status_code, _, _ = _check_fuexam_auth_file()
+        logged_in, status_code, _, _ = _check_fuexam_auth_file(client_id)
         if not logged_in:
             raise HTTPException(
                 status_code=401,
@@ -146,13 +158,17 @@ async def create_job(payload: JobCreateRequest):
         exam_ids=payload.exam_ids,
         platform=payload.platform,
         exam_titles=payload.exam_titles,
+        client_id=client_id,
     )
+    if client_id:
+        _job_owners[job.job_id] = client_id
     return JobResponse.from_orm(job)
 
 
 @router.get("/{job_id}", response_model=JobResponse)
-async def get_job_status(job_id: str, db: AsyncSession = Depends(get_db)):
+async def get_job_status(job_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     """Get the current status of a job."""
+    _require_job_owner(job_id, request)
     stmt = select(Job).where(Job.job_id == job_id)
     res = await db.execute(stmt)
     job = res.scalar_one_or_none()
@@ -162,8 +178,9 @@ async def get_job_status(job_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/{job_id}/cancel", response_model=JobResponse)
-async def cancel_job_endpoint(job_id: str, db: AsyncSession = Depends(get_db)):
+async def cancel_job_endpoint(job_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     """Cancel a running or pending compilation job."""
+    _require_job_owner(job_id, request)
     orchestrator = get_orchestrator()
     await orchestrator.cancel_job(job_id)
 
