@@ -763,7 +763,7 @@ def _extract_n_detailed_from_choose_region(sub_bool: np.ndarray) -> Tuple[Option
             w0, w1, w2 = words[idx], words[idx + 1], words[idx + 2]
             w0_width = max(b[2] for b in w0) - min(b[0] for b in w0)
             w2_width = max(b[2] for b in w2) - min(b[0] for b in w2)
-            if 3 <= len(w0) <= 9 and w0_width >= 22 and len(w1) == 1 and w2_width >= 18:
+            if 2 <= len(w0) <= 9 and w0_width >= 22 and len(w1) == 1 and w2_width >= 18:
                 db = w1[0]
                 digit_crop = sub_bool[db[1]:db[3], db[0]:db[2]]
                 d, glyph_high, _ = _classify_digit_glyph_detailed(digit_crop)
@@ -804,8 +804,18 @@ def read_choice_hint_n_detailed(
         regions.append(((a[108:min(134, H), 132:min(260, W)] < 180).all(axis=2)))
     if W >= 1200 and H >= 100:
         pill_box = a[8:65, int(0.55 * W):int(0.96 * W)]
-        has_yellow = int(((pill_box[..., 0] > 230) & (pill_box[..., 1] > 205) & (pill_box[..., 2] < 215) & ((pill_box[..., 0].astype(int) - pill_box[..., 2].astype(int)) >= 25)).sum()) >= 80
-        if has_yellow:
+        y_mask = (
+            (pill_box[..., 0] > 230)
+            & (pill_box[..., 1] > 205)
+            & (pill_box[..., 2] < 215)
+            & ((pill_box[..., 0].astype(int) - pill_box[..., 2].astype(int)) >= 25)
+        )
+        if int(y_mask.sum()) >= 80:
+            y_ys, y_xs = np.where(y_mask)
+            sub = pill_box[max(0, int(y_ys.min()) + 2):int(y_ys.max()) - 1, max(0, int(y_xs.min()) + 4):int(y_xs.max()) - 3]
+            if sub.size > 0:
+                for thr in (145, 155, 165):
+                    regions.append(np.pad(sub[..., 1] < thr, 4, constant_values=False))
             regions.append((pill_box.mean(axis=2) < 175))
 
     for sub in regions:

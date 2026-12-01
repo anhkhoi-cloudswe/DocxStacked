@@ -509,6 +509,14 @@ def crop_question_single(
                         int(box[0] + xs.max() + 1),
                         int(box[1] + ys.max() + 1),
                     )
+                    # Extend right edge for faint/anti-aliased trailing punctuation (e.g. ':' or '.')
+                    rx_end = min(box[2], bx[2] + 10)
+                    if rx_end > bx[2]:
+                        strip = a[bx[1] : bx[3], bx[2] : rx_end]
+                        p_mask = (strip.mean(2) < 200) & ((strip.max(2) - strip.min(2)) < 30)
+                        _, p_xs = np.where(p_mask)
+                        if len(p_xs) > 0:
+                            bx = (bx[0], bx[1], int(bx[2] + p_xs.max() + 1), bx[3])
                     num_lines = count_text_lines(m[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1])
                     if num_lines < 3:
                         warnings.append("few_lines")
@@ -564,6 +572,14 @@ def crop_question_single(
                         int(box[0] + xs.max() + 1),
                         int(box[1] + ys.max() + 1),
                     )
+                    # Extend right edge for faint/anti-aliased trailing punctuation (e.g. ':' or '.')
+                    rx_end = min(box[2], bx[2] + 10)
+                    if rx_end > bx[2]:
+                        strip = a[bx[1] : bx[3], bx[2] : rx_end]
+                        p_mask = (strip.mean(2) < 200) & ((strip.max(2) - strip.min(2)) < 30)
+                        _, p_xs = np.where(p_mask)
+                        if len(p_xs) > 0:
+                            bx = (bx[0], bx[1], int(bx[2] + p_xs.max() + 1), bx[3])
                     num_lines = count_text_lines(m[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1])
                     if num_lines < 3:
                         warnings.append("few_lines")
@@ -681,6 +697,14 @@ def crop_question_single(
                         int(box[0] + xs.max() + 1),
                         int(box[1] + ys.max() + 1),
                     )
+                    # Extend right edge for faint/anti-aliased trailing punctuation (e.g. ':' or '.')
+                    rx_end = min(box[2], bx[2] + 10)
+                    if rx_end > bx[2]:
+                        strip = a[bx[1] : bx[3], bx[2] : rx_end]
+                        p_mask = (strip.mean(2) < 200) & ((strip.max(2) - strip.min(2)) < 30)
+                        _, p_xs = np.where(p_mask)
+                        if len(p_xs) > 0:
+                            bx = (bx[0], bx[1], int(bx[2] + p_xs.max() + 1), bx[3])
                     # Structural check: line count >= 3
                     num_lines = count_text_lines(m[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1])
                     if num_lines < 3 and not is_split_2col:
@@ -750,12 +774,20 @@ def crop_question_single(
                     bands.append((start_y, min(320, H)))
 
                 if len(bands) >= 2:
-                    b0_end = bands[0][1]
-                    b1_start = bands[1][0]
-                    if b1_start - b0_end >= 10:
-                        y0 = b1_start - 12
+                    # Check for centered header + large gap (>100px) layout (e.g. VNR202 SU26 B5 RE)
+                    last_hdr_end = bands[-1][1]
+                    body_ys = np.where(row_counts[last_hdr_end:] > 15)[0]
+                    if len(body_ys) > 0 and body_ys[0] >= 100:
+                        layout = "fuexam_2026_centered_header"
+                        # Keep the last header band if it is '(Choose N answer(s))'
+                        y0 = max(0, bands[-1][0] - 12)
                     else:
-                        y0 = max(0, bands[0][0] - 12)
+                        b0_end = bands[0][1]
+                        b1_start = bands[1][0]
+                        if b1_start - b0_end >= 10:
+                            y0 = b1_start - 12
+                        else:
+                            y0 = max(0, bands[0][0] - 12)
                 elif len(bands) == 1:
                     y0 = max(0, bands[0][0] - 12)
                 else:
@@ -863,78 +895,103 @@ def crop_question_single(
                     y_bot = (min(bot_dark_ys) - 8) if bot_dark_ys else (H - 8)
 
                     # Find vertical whitespace gap between left A-D circles (x ~ 60..160) and question text (x >= 165)
-                    x_start_q = 165
+                    x_start_q = None
                     body_dark = (a[y_div + 10:y_bot, :min(300, W)] < 200).all(axis=2)
                     col_sums = body_dark.sum(axis=0)
                     # Find first zero-column gap after the A-D circles (scan x=120..220)
-                    for x_scan in range(120, min(220, W)):
-                        if col_sums[x_scan] == 0 and x_scan >= 145:
-                            # Confirm text exists to the right
-                            if col_sums[x_scan:min(280, W)].sum() > 20:
-                                x_start_q = x_scan
-                                break
+                    # Only treat as A-D circle layout if x=25..60 is empty (no left-aligned text)
+                    if int(col_sums[25:60].sum()) <= 20:
+                        for x_scan in range(120, min(220, W)):
+                            if col_sums[x_scan] == 0 and x_scan >= 145:
+                                # Confirm text exists to the right
+                                if col_sums[x_scan:min(280, W)].sum() > 20:
+                                    x_start_q = x_scan
+                                    break
 
-                    # Extract yellow 'Choose N answer' pill from top header
-                    hint_crop = None
-                    px0, py0, px1, py1 = int(0.65 * W), 6, int(0.92 * W), max(12, y_div - 4)
-                    p_sub = a[py0:py1, px0:px1]
-                    y_mask = (p_sub[..., 0] > 230) & (p_sub[..., 1] > 205) & (p_sub[..., 2] < 215) & ((p_sub[..., 0].astype(int) - p_sub[..., 2].astype(int)) >= 25)
-                    y_ys, y_xs = np.where(y_mask)
-                    if len(y_ys) >= 40:
-                        hint_crop = im.crop((
-                            px0 + int(y_xs.min()),
-                            py0 + int(y_ys.min()),
-                            px0 + int(y_xs.max()) + 1,
-                            py0 + int(y_ys.max()) + 1,
-                        ))
-
-                    box = (x_start_q, y_div + 6, W - 4, y_bot)
-                    m = text_mask(
-                        a,
-                        box,
-                        dark_threshold=cfg.dark_threshold,
-                        color_diff_threshold=cfg.color_diff_threshold,
-                        border_dark_ratio=cfg.border_dark_ratio,
-                        border_edge_depth=cfg.border_edge_depth,
-                    )
-                    # Mask bottom-right FuExam watermark (y > H-140, x > W-260)
-                    wm_y0 = max(0, (H - 140) - box[1])
-                    wm_x0 = max(0, (W - 260) - box[0])
-                    if wm_y0 < m.shape[0] and wm_x0 < m.shape[1]:
-                        m[wm_y0:, wm_x0:] = False
-
-                    ys, xs = np.where(m)
-                    if len(ys) == 0:
-                        warnings.append("no_text")
-                        bx = box
-                    else:
-                        bx = (
-                            int(box[0] + xs.min()),
-                            int(box[1] + ys.min()),
-                            int(box[0] + xs.max() + 1),
-                            int(box[1] + ys.max() + 1),
-                        )
-                        q_core = im.crop(bx)
-                        pad = max(16, cfg.padding_px)
-                        if hint_crop is not None:
-                            w_out = max(hint_crop.width, q_core.width) + 2 * pad
-                            h_out = hint_crop.height + q_core.height + 3 * pad
-                            st = Image.new("RGB", (w_out, h_out), "white")
-                            st.paste(hint_crop, (pad, pad))
-                            st.paste(q_core, (pad, hint_crop.height + 2 * pad))
-                            final_cropped = st
+                    if x_start_q is None:
+                        # No left A-D circles: large-text layout with 'Choose N answer' pill at top-right.
+                        # Keep from top (including pill) down to last option, full left/right text bounds.
+                        layout = "cau_n_web_ui_no_abcd"
+                        body_mask = (a[:y_bot, :] < 200).all(axis=2)
+                        # Mask bottom-right FuExam watermark (y > H-140, x > W-260)
+                        if H > 140 and W > 260:
+                            body_mask[max(0, H - 140):, max(0, W - 260):] = False
+                        b_ys, b_xs = np.where(body_mask)
+                        if len(b_ys) > 0:
+                            bx = (
+                                max(0, int(b_xs.min()) - 16),
+                                max(0, int(b_ys.min()) - 10),
+                                min(W, int(b_xs.max()) + 17),
+                                min(y_bot, int(b_ys.max()) + 16),
+                            )
                         else:
-                            final_cropped = ImageOps.expand(q_core, border=pad, fill="white")
+                            bx = (0, 0, W, y_bot)
+                        # Skip the rest of cau_n_web_ui A-D cropping
+                        m_text = body_mask[bx[1]:bx[3], bx[0]:bx[2]]
+                        num_lines = count_text_lines(m_text)
+                    else:
 
-                        num_lines = count_text_lines(m[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1])
-                        if num_lines < 3:
-                            warnings.append("few_lines")
-                        if num_lines <= 2:
-                            warnings.append("missing_stem")
-                        elif 3 <= num_lines <= 4:
-                            warnings.append("options_incomplete")
-                        if (bx[3] - bx[1]) < 80 or num_lines <= 1:
-                            warnings.append("missing_options")
+                        # Extract yellow 'Choose N answer' pill from top header
+                        hint_crop = None
+                        px0, py0, px1, py1 = int(0.65 * W), 6, int(0.92 * W), max(12, y_div - 4)
+                        p_sub = a[py0:py1, px0:px1]
+                        y_mask = (p_sub[..., 0] > 230) & (p_sub[..., 1] > 205) & (p_sub[..., 2] < 215) & ((p_sub[..., 0].astype(int) - p_sub[..., 2].astype(int)) >= 25)
+                        y_ys, y_xs = np.where(y_mask)
+                        if len(y_ys) >= 40:
+                            hint_crop = im.crop((
+                                px0 + int(y_xs.min()),
+                                py0 + int(y_ys.min()),
+                                px0 + int(y_xs.max()) + 1,
+                                py0 + int(y_ys.max()) + 1,
+                            ))
+
+                        box = (x_start_q, y_div + 6, W - 4, y_bot)
+                        m = text_mask(
+                            a,
+                            box,
+                            dark_threshold=cfg.dark_threshold,
+                            color_diff_threshold=cfg.color_diff_threshold,
+                            border_dark_ratio=cfg.border_dark_ratio,
+                            border_edge_depth=cfg.border_edge_depth,
+                        )
+                        # Mask bottom-right FuExam watermark (y > H-140, x > W-260)
+                        wm_y0 = max(0, (H - 140) - box[1])
+                        wm_x0 = max(0, (W - 260) - box[0])
+                        if wm_y0 < m.shape[0] and wm_x0 < m.shape[1]:
+                            m[wm_y0:, wm_x0:] = False
+
+                        ys, xs = np.where(m)
+                        if len(ys) == 0:
+                            warnings.append("no_text")
+                            bx = box
+                        else:
+                            bx = (
+                                int(box[0] + xs.min()),
+                                int(box[1] + ys.min()),
+                                int(box[0] + xs.max() + 1),
+                                int(box[1] + ys.max() + 1),
+                            )
+                            q_core = im.crop(bx)
+                            pad = max(16, cfg.padding_px)
+                            if hint_crop is not None:
+                                w_out = max(hint_crop.width, q_core.width) + 2 * pad
+                                h_out = hint_crop.height + q_core.height + 3 * pad
+                                st = Image.new("RGB", (w_out, h_out), "white")
+                                st.paste(hint_crop, (pad, pad))
+                                st.paste(q_core, (pad, hint_crop.height + 2 * pad))
+                                final_cropped = st
+                            else:
+                                final_cropped = ImageOps.expand(q_core, border=pad, fill="white")
+
+                            num_lines = count_text_lines(m[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1])
+                            if num_lines < 3:
+                                warnings.append("few_lines")
+                            if num_lines <= 2:
+                                warnings.append("missing_stem")
+                            elif 3 <= num_lines <= 4:
+                                warnings.append("options_incomplete")
+                            if (bx[3] - bx[1]) < 80 or num_lines <= 1:
+                                warnings.append("missing_options")
                 elif (tl_wp := find_top_left_white_panel(a, min_val=cfg.white_min_val)):
                     layout = "top_left_white_panel"
                     box = tl_wp
@@ -1098,12 +1155,12 @@ def crop_question_single(
         if bx[1] <= 2:
             warnings.append("top_edge")
         right_panel_edge = box[2] if box else W
-        if (bx[2] >= right_panel_edge - 3 or bx[2] >= W - 3) and layout not in ("fuexam_2026", "cau_n_web_ui", "modern_2026_split_username"):
+        if (bx[2] >= right_panel_edge - 3 or bx[2] >= W - 3) and layout not in ("fuexam_2026", "fuexam_2026_centered_header", "cau_n_web_ui", "cau_n_web_ui_no_abcd", "modern_2026_split_username"):
             warnings.append("right_edge")
         crop_area = (bx[2] - bx[0]) * (bx[3] - bx[1])
         panel_area = (box[2] - box[0]) * (box[3] - box[1]) if box else (W * H)
         is_already_cropped = box is not None and (panel_area >= 0.95 * W * H)
-        if crop_area > cfg.crop_too_large_ratio * W * H and not is_already_cropped and layout not in ("fuexam_2026", "cau_n_web_ui", "modern_2026_split_username"):
+        if crop_area > cfg.crop_too_large_ratio * W * H and not is_already_cropped and layout not in ("fuexam_2026", "fuexam_2026_centered_header", "cau_n_web_ui", "cau_n_web_ui_no_abcd", "modern_2026_split_username"):
             warnings.append("crop_too_large")
 
         # source_clipped check:
