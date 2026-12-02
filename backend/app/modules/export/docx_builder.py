@@ -848,7 +848,7 @@ def build_exam_docx(
         src = vb.get("_source", "")
         has_ai_votes = bool(vb.get("_ai_votes"))
         is_ai_only = getattr(ans, "source", None) == "ai" or src == "ai" or st == "AI"
-        is_ai_tiebreak = (not is_ai_only) and has_ai_votes and src == "comments" and st == "CONFLICT"
+        is_ai_tiebreak = (not is_ai_only) and has_ai_votes and src == "comments" and st in ("CONFLICT", "WEAK")
 
         if not ans or is_q_mark or st == "NO_DATA" or src == "no_data":
             no_data_cnt += 1

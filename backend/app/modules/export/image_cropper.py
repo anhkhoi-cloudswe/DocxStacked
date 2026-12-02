@@ -994,7 +994,7 @@ def crop_question_single(
                                 warnings.append("options_incomplete")
                             if (bx[3] - bx[1]) < 80 or num_lines <= 1:
                                 warnings.append("missing_options")
-                elif (tl_wp := find_top_left_white_panel(a, min_val=cfg.white_min_val)):
+                elif (tl_wp := find_top_left_white_panel(a, min_val=cfg.white_min_val)) and not (tl_wp[2] < 0.5 * W or tl_wp[3] < 0.45 * H):
                     layout = "top_left_white_panel"
                     box = tl_wp
                     # Extract text strictly inside top-left white panel, isolating out watermark FUO and bottom-right yellow label

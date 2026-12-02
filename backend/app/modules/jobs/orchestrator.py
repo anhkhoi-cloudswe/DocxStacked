@@ -1466,6 +1466,10 @@ class JobOrchestrator:
                                 else:
                                     # Câu rơi vào WEAK, CONFLICT, hoặc NO_DATA -> Đủ điều kiện gọi AI
                                     has_missing_options = "missing_options" in (q_obj.crop_warnings or [])
+                                    if has_missing_options and ai_enabled and ai_mode != "off":
+                                        logger.warning(
+                                            f"Exam {exam.id} Question {q_idx}: skipping AI because crop_warnings has missing_options."
+                                        )
                                     need_ai = ai_enabled and not has_missing_options and ai_mode != "off"
                                     ai_votes = []
                                     ai_options = {}
