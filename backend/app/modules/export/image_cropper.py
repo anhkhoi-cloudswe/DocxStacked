@@ -910,24 +910,26 @@ def crop_question_single(
 
                     if x_start_q is None:
                         # No left A-D circles: large-text layout with 'Choose N answer' pill at top-right.
-                        # Keep from top (including pill) down to last option, full left/right text bounds.
+                        # Crop below y_div (excluding title chip + logo) down to last option, with small padding.
                         layout = "cau_n_web_ui_no_abcd"
-                        body_mask = (a[:y_bot, :] < 200).all(axis=2)
+                        y_body_top = min(y_bot, y_div + 6)
+                        body_mask = (a[y_body_top:y_bot, :] < 200).all(axis=2)
                         # Mask bottom-right FuExam watermark (y > H-140, x > W-260)
-                        if H > 140 and W > 260:
-                            body_mask[max(0, H - 140):, max(0, W - 260):] = False
+                        wm_y0 = max(0, (H - 140) - y_body_top)
+                        if wm_y0 < body_mask.shape[0] and W > 260:
+                            body_mask[wm_y0:, max(0, W - 260):] = False
                         b_ys, b_xs = np.where(body_mask)
                         if len(b_ys) > 0:
                             bx = (
                                 max(0, int(b_xs.min()) - 16),
-                                max(0, int(b_ys.min()) - 10),
+                                max(y_body_top, y_body_top + int(b_ys.min()) - 12),
                                 min(W, int(b_xs.max()) + 17),
-                                min(y_bot, int(b_ys.max()) + 16),
+                                min(y_bot, y_body_top + int(b_ys.max()) + 16),
                             )
                         else:
-                            bx = (0, 0, W, y_bot)
+                            bx = (0, y_body_top, W, y_bot)
                         # Skip the rest of cau_n_web_ui A-D cropping
-                        m_text = body_mask[bx[1]:bx[3], bx[0]:bx[2]]
+                        m_text = body_mask[max(0, bx[1] - y_body_top):max(0, bx[3] - y_body_top), bx[0]:bx[2]]
                         num_lines = count_text_lines(m_text)
                     else:
 
