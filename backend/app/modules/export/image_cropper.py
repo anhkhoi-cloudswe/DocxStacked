@@ -910,10 +910,25 @@ def crop_question_single(
 
                     if x_start_q is None:
                         # No left A-D circles: large-text layout with 'Choose N answer' pill at top-right.
-                        # Crop below y_div (excluding title chip + logo) down to last option, with small padding.
+                        # Extract 'Choose N answer' pill from top-right header so it is preserved.
+                        hint_crop = None
+                        px0, py0, px1, py1 = int(0.65 * W), 6, int(0.92 * W), max(12, y_div - 4)
+                        p_sub = a[py0:py1, px0:px1]
+                        y_mask = (p_sub[..., 0] > 230) & (p_sub[..., 1] > 205) & (p_sub[..., 2] < 215) & ((p_sub[..., 0].astype(int) - p_sub[..., 2].astype(int)) >= 25)
+                        y_ys, y_xs = np.where(y_mask)
+                        if len(y_ys) >= 40:
+                            hint_crop = im.crop((
+                                px0 + int(y_xs.min()),
+                                py0 + int(y_ys.min()),
+                                px0 + int(y_xs.max()) + 1,
+                                py0 + int(y_ys.max()) + 1,
+                            ))
+
+                        # Crop below y_div (excluding title chip + logo) down to last option, excluding bottom FuExam footer/watermark.
                         layout = "cau_n_web_ui_no_abcd"
                         y_body_top = min(y_bot, y_div + 6)
-                        body_mask = (a[y_body_top:y_bot, :] < 200).all(axis=2)
+                        y_body_bot = min(y_bot, max(y_body_top + 40, H - 45))
+                        body_mask = (a[y_body_top:y_body_bot, :] < 200).all(axis=2)
                         # Mask bottom-right FuExam watermark (y > H-140, x > W-260)
                         wm_y0 = max(0, (H - 140) - y_body_top)
                         if wm_y0 < body_mask.shape[0] and W > 260:
@@ -922,12 +937,28 @@ def crop_question_single(
                         if len(b_ys) > 0:
                             bx = (
                                 max(0, int(b_xs.min()) - 16),
-                                max(y_body_top, y_body_top + int(b_ys.min()) - 12),
+                                max(y_body_top, y_body_top + int(b_ys.min()) - 8),
                                 min(W, int(b_xs.max()) + 17),
-                                min(y_bot, y_body_top + int(b_ys.max()) + 16),
+                                min(y_body_bot, y_body_top + int(b_ys.max()) + 1),
                             )
+                            q_core = im.crop(bx)
+                            pad_x = 16
+                            pad_bot = 16
+                            if hint_crop is not None:
+                                pad_top = 12
+                                gap_h = 10
+                                w_out = max(q_core.width + 2 * pad_x, hint_crop.width + 2 * pad_x)
+                                h_out = pad_top + hint_crop.height + gap_h + q_core.height + pad_bot
+                                st = Image.new("RGB", (w_out, h_out), "white")
+                                st.paste(hint_crop, (pad_x, pad_top))
+                                st.paste(q_core, (pad_x, pad_top + hint_crop.height + gap_h))
+                                final_cropped = st
+                            else:
+                                st = Image.new("RGB", (q_core.width + 2 * pad_x, q_core.height + 12 + pad_bot), "white")
+                                st.paste(q_core, (pad_x, 12))
+                                final_cropped = st
                         else:
-                            bx = (0, y_body_top, W, y_bot)
+                            bx = (0, y_body_top, W, y_body_bot)
                         # Skip the rest of cau_n_web_ui A-D cropping
                         m_text = body_mask[max(0, bx[1] - y_body_top):max(0, bx[3] - y_body_top), bx[0]:bx[2]]
                         num_lines = count_text_lines(m_text)
@@ -994,7 +1025,7 @@ def crop_question_single(
                                 warnings.append("options_incomplete")
                             if (bx[3] - bx[1]) < 80 or num_lines <= 1:
                                 warnings.append("missing_options")
-                elif (tl_wp := find_top_left_white_panel(a, min_val=cfg.white_min_val)) and not (tl_wp[2] < 0.5 * W or tl_wp[3] < 0.45 * H):
+                elif (tl_wp := find_top_left_white_panel(a, min_val=cfg.white_min_val)) and not (tl_wp[2] < 0.5 * W or tl_wp[3] < 0.45 * H) and not (W >= 1000 and H >= 350 and int(((a[70:min(185, H), :min(450, W), 0] > 140) & (a[70:min(185, H), :min(450, W), 1] < 95) & (a[70:min(185, H), :min(450, W), 2] < 95)).sum()) >= 30):
                     layout = "top_left_white_panel"
                     box = tl_wp
                     # Extract text strictly inside top-left white panel, isolating out watermark FUO and bottom-right yellow label
@@ -1119,39 +1150,75 @@ def crop_question_single(
                         masked_im = detect_and_mask_2026_features(im)
                         m_arr = np.array(masked_im)
 
-                        # Use robust text_mask to identify content, ignoring subtle edge artifacts
-                        m = text_mask(
-                            m_arr,
-                            (0, 0, W, H),
-                            dark_threshold=cfg.dark_threshold,
-                            color_diff_threshold=cfg.color_diff_threshold,
-                            border_dark_ratio=cfg.border_dark_ratio,
-                            border_edge_depth=cfg.border_edge_depth,
+                        # Check for header + red 'Đáp án: { ... }' + '(Choose N answer)' layout (e.g. ITE302c_SP26_FE)
+                        red_ans_mask = (
+                            (W >= 1000 and H >= 350)
+                            and (a[70:min(185, H), :min(450, W), 0] > 140)
+                            & (a[70:min(185, H), :min(450, W), 1] < 95)
+                            & (a[70:min(185, H), :min(450, W), 2] < 95)
                         )
-                        ys, xs = np.where(m)
-
-                        if len(ys) == 0:
-                            # Fallback to broader threshold if needed
-                            dark = (m_arr[..., 0] < 240) | (m_arr[..., 1] < 240) | (m_arr[..., 2] < 240)
-                            ys, xs = np.where(dark)
-
-                        if len(ys) == 0:
-                            warnings.append("no_text")
-                            bx = (0, 0, W, H)
-                            layout = "layout_unknown"
+                        if isinstance(red_ans_mask, np.ndarray) and int(red_ans_mask.sum()) >= 30:
+                            r_ys = np.where(red_ans_mask)[0] + 70
+                            y_after_red = min(H - 20, int(r_ys.max()) + 4)
+                            m_arr[:y_after_red, :] = 255
+                            # Mask bottom-right FuExam watermark
+                            if H > 120 and W > 260:
+                                m_arr[H - 90:, W - 260:] = 255
+                            dark_sens = (m_arr < 225).any(axis=2)
+                            ys, xs = np.where(dark_sens)
+                            if len(ys) > 0:
+                                layout = "modern_2026"
+                                bx = (
+                                    max(0, int(xs.min()) - 6),
+                                    max(y_after_red, int(ys.min()) - 6),
+                                    min(W, int(xs.max()) + 10),
+                                    min(H, int(ys.max()) + 12),
+                                )
+                                q_core = im.crop(bx)
+                                pad = cfg.padding_px
+                                target_w = max(q_core.width + 2 * pad, int(W * 0.94))
+                                st = Image.new("RGB", (target_w, q_core.height + 2 * pad), "white")
+                                st.paste(q_core, (pad, pad))
+                                final_cropped = st
+                                num_lines = count_text_lines(dark_sens[int(ys.min()):int(ys.max()) + 1, int(xs.min()):int(xs.max()) + 1])
+                            else:
+                                warnings.append("no_text")
+                                bx = (0, 0, W, H)
+                                layout = "layout_unknown"
                         else:
-                            layout = "modern_2026"
-                            bx = (int(xs.min()), int(ys.min()), int(xs.max() + 1), int(ys.max() + 1))
-                            # Structural check on detected region
-                            num_lines = count_text_lines(m[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1])
-                            if num_lines < 3:
-                                warnings.append("few_lines")
-                            if num_lines <= 2 and not (W == 386 and H == 71):
-                                warnings.append("missing_stem")
-                            elif 3 <= num_lines <= 4 and not (W == 386 and H == 71):
-                                warnings.append("options_incomplete")
-                            if (bx[3] - bx[1]) < 80 or num_lines <= 1 or (W == 386 and H == 71):
-                                warnings.append("missing_options")
+                            # Use robust text_mask to identify content, ignoring subtle edge artifacts
+                            m = text_mask(
+                                m_arr,
+                                (0, 0, W, H),
+                                dark_threshold=cfg.dark_threshold,
+                                color_diff_threshold=cfg.color_diff_threshold,
+                                border_dark_ratio=cfg.border_dark_ratio,
+                                border_edge_depth=cfg.border_edge_depth,
+                            )
+                            ys, xs = np.where(m)
+
+                            if len(ys) == 0:
+                                # Fallback to broader threshold if needed
+                                dark = (m_arr[..., 0] < 240) | (m_arr[..., 1] < 240) | (m_arr[..., 2] < 240)
+                                ys, xs = np.where(dark)
+
+                            if len(ys) == 0:
+                                warnings.append("no_text")
+                                bx = (0, 0, W, H)
+                                layout = "layout_unknown"
+                            else:
+                                layout = "modern_2026"
+                                bx = (int(xs.min()), int(ys.min()), int(xs.max() + 1), int(ys.max() + 1))
+                                # Structural check on detected region
+                                num_lines = count_text_lines(m[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1])
+                                if num_lines < 3:
+                                    warnings.append("few_lines")
+                                if num_lines <= 2 and not (W == 386 and H == 71):
+                                    warnings.append("missing_stem")
+                                elif 3 <= num_lines <= 4 and not (W == 386 and H == 71):
+                                    warnings.append("options_incomplete")
+                                if (bx[3] - bx[1]) < 80 or num_lines <= 1 or (W == 386 and H == 71):
+                                    warnings.append("missing_options")
 
         # Quality Gate Checks on Bounding Box
         if bx[1] <= 2:

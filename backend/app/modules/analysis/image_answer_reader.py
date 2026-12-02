@@ -794,14 +794,8 @@ def read_choice_hint_n_detailed(
     H, W = a.shape[:2]
 
     regions = []
-    if W >= 1200 and H >= 500:
-        regions.append(((a[170:280, 40:500] < 180).all(axis=2)))
-    if W >= 800 and H <= 400:
-        regions.append((a[38:min(68, H), 5:min(240, W)].mean(axis=2) < 210))
-    if W >= 400 and H >= 140:
-        regions.append(((a[45:min(115, H), 0:min(220, W)] < 185).all(axis=2)))
-    if W >= 1850 and H >= 700:
-        regions.append(((a[108:min(134, H), 132:min(260, W)] < 180).all(axis=2)))
+    # Check top-right orange/yellow 'Choose N answer(s)' pill FIRST so body text never shadows it
+    has_top_pill = False
     if W >= 1200 and H >= 100:
         pill_box = a[8:65, int(0.55 * W):int(0.96 * W)]
         y_mask = (
@@ -811,12 +805,23 @@ def read_choice_hint_n_detailed(
             & ((pill_box[..., 0].astype(int) - pill_box[..., 2].astype(int)) >= 25)
         )
         if int(y_mask.sum()) >= 80:
+            has_top_pill = True
             y_ys, y_xs = np.where(y_mask)
             sub = pill_box[max(0, int(y_ys.min()) + 2):int(y_ys.max()) - 1, max(0, int(y_xs.min()) + 4):int(y_xs.max()) - 3]
             if sub.size > 0:
                 for thr in (145, 155, 165):
                     regions.append(np.pad(sub[..., 1] < thr, 4, constant_values=False))
             regions.append((pill_box.mean(axis=2) < 175))
+
+    if not has_top_pill:
+        if W >= 1200 and H >= 500:
+            regions.append(((a[170:280, 40:500] < 180).all(axis=2)))
+        if W >= 800 and H <= 400:
+            regions.append((a[38:min(68, H), 5:min(240, W)].mean(axis=2) < 210))
+        if W >= 400 and H >= 140:
+            regions.append(((a[45:min(115, H), 0:min(220, W)] < 185).all(axis=2)))
+        if W >= 1850 and H >= 700:
+            regions.append(((a[108:min(134, H), 132:min(260, W)] < 180).all(axis=2)))
 
     for sub in regions:
         res, is_high = _extract_n_detailed_from_choose_region(sub)

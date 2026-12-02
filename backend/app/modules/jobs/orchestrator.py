@@ -1015,7 +1015,7 @@ class JobOrchestrator:
         from backend.app.modules.analysis.image_answer_reader import (
             evaluate_choice_count_consistency,
             read_answer_from_image,
-            read_choice_hint_n,
+            read_choice_hint_n_detailed,
         )
         from backend.app.modules.analysis.voting import tally_votes
         from backend.app.modules.export.docx_builder import build_exam_docx
@@ -1457,8 +1457,15 @@ class JobOrchestrator:
                                     ))
                                 prelim_res = tally_votes(q_comments, ai_weight=ai_weight, max_option_letter=max_opt_letter) if q_comments else None
 
-                                # Nếu bình luận đã đạt CONFIDENT (>= 0.80) -> Không gọi AI
-                                if prelim_res and prelim_res.status == AnswerStatus.CONFIDENT and prelim_res.confidence >= 0.80:
+                                # Nếu bình luận đã đạt CONFIDENT (>= 0.80) VÀ không lệch số lượng lựa chọn N -> Không gọi AI
+                                prelim_n_mismatch = False
+                                if prelim_res and prelim_res.status == AnswerStatus.CONFIDENT and prelim_res.confidence >= 0.80 and img_path and not source_image_invalid:
+                                    exp_n, _ = read_choice_hint_n_detailed(img_path, ai_service=ai_service)
+                                    valid_l = [a for a in (prelim_res.answer_set or []) if a != "?"]
+                                    if exp_n and exp_n > 0 and valid_l and len(valid_l) != exp_n:
+                                        prelim_n_mismatch = True
+
+                                if prelim_res and prelim_res.status == AnswerStatus.CONFIDENT and prelim_res.confidence >= 0.80 and not prelim_n_mismatch:
                                     ans_set = prelim_res.answer_set
                                     ans_status = AnswerStatus.CONFIDENT
                                     ans_conf = prelim_res.confidence
