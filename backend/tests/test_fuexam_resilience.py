@@ -293,11 +293,12 @@ async def test_per_question_and_per_exam_isolation_and_retry_failed(tmp_path, mo
     monkeypatch.setattr("backend.app.modules.export.docx_builder.settings.BASE_DIR", tmp_path)
     monkeypatch.setattr(fuexam_crawler, "CACHE_DIR", tmp_path / "data" / "cache" / "fuexam")
 
-    auth_dir = settings.DATA_DIR / "auth"
-    auth_dir.mkdir(parents=True, exist_ok=True)
-    (auth_dir / "fuexam_storage_state.json").write_text(
-        json.dumps({"cookies": [{"name": "xf_user", "value": "mock_user"}]}),
-        encoding="utf-8",
+    from backend.app.modules.auth.fuexam_session_store import CLIENT_ID_HEADER, fuexam_session_store
+    test_cid = "test-client-resilience"
+    fuexam_session_store.set_session(
+        test_cid,
+        [{"name": "xf_user", "value": "mock_user"}],
+        username="TestUser",
     )
 
     sample_img = tmp_path / "sample.png"
@@ -344,7 +345,7 @@ async def test_per_question_and_per_exam_isolation_and_retry_failed(tmp_path, mo
          patch("backend.app.modules.analysis.ai_check.AICheckService.analyze_question_ensemble", return_value=[AIQuestionAnalysis(answers=["A"], confidence=0.9, provider="gemini", options={})]):
 
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="http://test", headers={CLIENT_ID_HEADER: test_cid}) as client:
             resp = await client.post("/api/jobs", json={
                 "subject_code": "HCM202",
                 "exam_type": "FE",

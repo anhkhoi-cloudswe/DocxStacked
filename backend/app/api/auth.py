@@ -1001,7 +1001,7 @@ async def record_fuexam_modal_session_metric(payload: FuexamModalMetricRequest):
 
 
 @router.post("/fuexam/login/start", response_model=FuexamLoginSessionResponse)
-async def start_fuexam_login():
+async def start_fuexam_login(request: Request):
     """
     Khởi động cửa sổ Chromium headed để người dùng đăng nhập fuexam.me.
     - Xoá fuexam_login_ipc.json và truncate fuexam_login.log trước mỗi lần start.
@@ -1018,7 +1018,7 @@ async def start_fuexam_login():
         )
 
     # 1. Nếu đã đăng nhập rồi
-    logged_in, _, username, _ = _check_fuexam_auth_file()
+    logged_in, _, username, _ = _check_fuexam_auth_file(_get_client_id(request))
     if logged_in:
         _fuexam_session_state = {
             "run_id": None,
@@ -1178,12 +1178,12 @@ async def start_fuexam_login():
 
 
 @router.get("/fuexam/login/status", response_model=FuexamLoginSessionResponse)
-async def get_fuexam_login_status():
+async def get_fuexam_login_status(request: Request):
     """Theo dõi tiến độ đăng nhập fuexam.me kèm 20 dòng log mới nhất đã lọc sạch token."""
     global _fuexam_session_state
 
-    # 1. Kiểm tra nếu file storage_state đã xuất hiện phiên hợp lệ
-    logged_in, _, username, _ = _check_fuexam_auth_file()
+    # 1. Kiểm tra nếu client_id đã có phiên hợp lệ
+    logged_in, _, username, _ = _check_fuexam_auth_file(_get_client_id(request))
     if logged_in:
         cleanup_fuexam_chrome_and_profiles()
         _fuexam_session_state["state"] = "success"

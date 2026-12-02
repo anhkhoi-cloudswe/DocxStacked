@@ -23,6 +23,7 @@ from backend.app.modules.export.image_cropper import CropResult
 from backend.app.main import app
 from backend.app.core.config import get_settings
 from backend.app.db.session import init_db
+from backend.app.modules.auth.fuexam_session_store import CLIENT_ID_HEADER, fuexam_session_store
 from backend.app.modules.jobs.orchestrator import get_orchestrator
 
 
@@ -40,16 +41,16 @@ async def test_fuexam_orchestrator_via_post_jobs_c1_c2(tmp_path, monkeypatch):
     monkeypatch.setattr("backend.app.modules.jobs.orchestrator.settings.BASE_DIR", tmp_path)
     monkeypatch.setattr("backend.app.modules.export.docx_builder.settings.BASE_DIR", tmp_path)
     
-    # 1. Setup mock auth file
-    auth_dir = settings.DATA_DIR / "auth"
-    auth_dir.mkdir(parents=True, exist_ok=True)
-    auth_file = auth_dir / "fuexam_storage_state.json"
-    auth_file.write_text(json.dumps({
-        "cookies": [
+    # 1. Setup mock session in RAM for client_id
+    test_cid = "test-client-orchestrator-c1c2"
+    fuexam_session_store.set_session(
+        test_cid,
+        [
             {"name": "xf_user", "value": "mock_xf_user_val"},
-            {"name": "xf_session", "value": "mock_xf_session_val"}
-        ]
-    }), encoding="utf-8")
+            {"name": "xf_session", "value": "mock_xf_session_val"},
+        ],
+        username="TestUser",
+    )
 
     # 2. Setup mock question image
     img_dir = tmp_path / "mock_images"
@@ -111,7 +112,7 @@ async def test_fuexam_orchestrator_via_post_jobs_c1_c2(tmp_path, monkeypatch):
          patch("backend.app.modules.analysis.ai_check.AICheckService.analyze_question_ensemble", return_value=[AIQuestionAnalysis(answers=["A"], confidence=0.95, provider="gemini", options={"A": "Option A"})]):
 
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="http://test", headers={CLIENT_ID_HEADER: test_cid}) as client:
             # Part 1: Run 2 threads C1 and C2 via POST /api/jobs
             resp = await client.post("/api/jobs", json={
                 "subject_code": "MLN122",
@@ -205,12 +206,12 @@ async def test_orchestrator_formats_internal_errors_with_code(tmp_path, monkeypa
     monkeypatch.setattr("backend.app.modules.jobs.orchestrator.settings.BASE_DIR", tmp_path)
     monkeypatch.setattr("backend.app.modules.export.docx_builder.settings.BASE_DIR", tmp_path)
 
-    auth_dir = settings.DATA_DIR / "auth"
-    auth_dir.mkdir(parents=True, exist_ok=True)
-    auth_file = auth_dir / "fuexam_storage_state.json"
-    auth_file.write_text(json.dumps({
-        "cookies": [{"name": "xf_user", "value": "mock_val"}]
-    }), encoding="utf-8")
+    test_cid = "test-client-orchestrator-err"
+    fuexam_session_store.set_session(
+        test_cid,
+        [{"name": "xf_user", "value": "mock_val"}],
+        username="TestUser",
+    )
 
     def mock_broken_extract(url, session):
         raise NameError("name 'undefined_symbol' is not defined")
@@ -220,7 +221,7 @@ async def test_orchestrator_formats_internal_errors_with_code(tmp_path, monkeypa
          patch("backend.app.modules.crawler.fuexam_crawler.extract_thread_questions", side_effect=mock_broken_extract):
 
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="http://test", headers={CLIENT_ID_HEADER: test_cid}) as client:
             resp = await client.post("/api/jobs", json={
                 "subject_code": "MLN122",
                 "exam_type": "FE",

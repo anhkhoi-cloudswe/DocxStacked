@@ -141,33 +141,26 @@ def test_04_real_username_extraction_from_html():
 @pytest.mark.asyncio
 async def test_05_header_renders_real_username_no_leaked_tokens():
     """Yêu cầu 4: Khi đăng nhập thành công, username thật hiển thị, không lộ cookie hay token."""
-    settings = get_settings()
-    auth_file = settings.DATA_DIR / "auth" / "fuexam_storage_state.json"
-    user_file = settings.DATA_DIR / "auth" / "fuexam_user.json"
+    from backend.app.modules.auth.fuexam_session_store import CLIENT_ID_HEADER, fuexam_session_store
 
-    # Giả lập trạng thái đã đăng nhập với tên thật "Đông Khởi"
-    auth_file.write_text(json.dumps({
-        "cookies": [
-            {"name": "xf_user", "value": "5300,valid_token_sample", "domain": "fuexam.me"}
-        ]
-    }), encoding="utf-8")
-    user_file.write_text(json.dumps({
-        "username": "Đông Khởi",
-        "logged_in_at": "2026-11-22T14:00:00",
-    }), encoding="utf-8")
-
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get("/api/auth/fuexam/status")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["logged_in"] is True
-        assert data["status_code"] == "logged_in"
-        assert data["username"] == "Đông Khởi"
-        # Tuyệt đối không chứa chuỗi cookie nhạy cảm hay token
-        assert "valid_token_sample" not in json.dumps(data)
-        assert "5300" not in data["username"]
-
-    # Dọn dẹp
-    auth_file.unlink(missing_ok=True)
-    user_file.unlink(missing_ok=True)
+    test_cid = "test-client-auth-lifecycle-05"
+    fuexam_session_store.set_session(
+        test_cid,
+        [{"name": "xf_user", "value": "5300,valid_token_sample", "domain": "fuexam.me"}],
+        username="Đông Khởi",
+        auth_source="extension",
+    )
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test", headers={CLIENT_ID_HEADER: test_cid}) as client:
+            resp = await client.get("/api/auth/fuexam/status")
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["logged_in"] is True
+            assert data["status_code"] == "logged_in"
+            assert data["username"] == "Đông Khởi"
+            # Tuyệt đối không chứa chuỗi cookie nhạy cảm hay token
+            assert "valid_token_sample" not in json.dumps(data)
+            assert "5300" not in data["username"]
+    finally:
+        fuexam_session_store.delete_session(test_cid)

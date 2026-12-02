@@ -1004,6 +1004,7 @@ class JobOrchestrator:
             fetch_and_cache_media_image,
             fetch_and_cache_media_comments,
             FuexamHttpClient,
+            FuexamRequestError,
             CommentFetchError,
             JobCancelledError,
             set_active_fuexam_client,

@@ -149,9 +149,13 @@ async def test_05_extension_session_probe_success_saved():
     mock_resp.status_code = 200
     mock_resp.text = valid_html
 
+    from backend.app.modules.auth.fuexam_session_store import CLIENT_ID_HEADER, fuexam_session_store
+    test_cid = "test-client-ext-05"
+    fuexam_session_store.delete_session(test_cid)
+
     transport = ASGITransport(app=app)
     with patch("requests.get", return_value=mock_resp):
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="http://test", headers={CLIENT_ID_HEADER: test_cid}) as client:
             resp = await client.post(
                 "/api/auth/fuexam/extension-session",
                 json={
@@ -168,13 +172,11 @@ async def test_05_extension_session_probe_success_saved():
             assert data["success"] is True
             assert data["username"] == "Đông Khởi"
 
-            # Kiểm tra file đã lưu
-            assert auth_file.exists()
-            assert user_file.exists()
-
-            saved_user = json.loads(user_file.read_text(encoding="utf-8"))
-            assert saved_user["username"] == "Đông Khởi"
-            assert saved_user["auth_source"] == "extension"
+            # Kiểm tra phiên đã lưu trong RAM store theo client_id (không ghi đĩa)
+            sess = fuexam_session_store.get_session(test_cid)
+            assert sess is not None
+            assert sess.username == "Đông Khởi"
+            assert sess.auth_source == "extension"
 
             # Kiểm tra endpoint status trả auth_source="extension"
             status_resp = await client.get("/api/auth/fuexam/status")
@@ -183,6 +185,7 @@ async def test_05_extension_session_probe_success_saved():
             assert st_data["logged_in"] is True
             assert st_data["username"] == "Đông Khởi"
             assert st_data["auth_source"] == "extension"
+    fuexam_session_store.delete_session(test_cid)
 
 
 @pytest.mark.asyncio
@@ -207,10 +210,12 @@ async def test_06_extension_session_no_cookie_values_logged(caplog):
     mock_resp.status_code = 200
     mock_resp.text = valid_html
 
+    from backend.app.modules.auth.fuexam_session_store import CLIENT_ID_HEADER, fuexam_session_store
+    test_cid = "test-client-ext-06"
     transport = ASGITransport(app=app)
     with caplog.at_level(logging.DEBUG):
         with patch("requests.get", return_value=mock_resp):
-            async with AsyncClient(transport=transport, base_url="http://test") as client:
+            async with AsyncClient(transport=transport, base_url="http://test", headers={CLIENT_ID_HEADER: test_cid}) as client:
                 resp = await client.post(
                     "/api/auth/fuexam/extension-session",
                     json={
@@ -232,43 +237,44 @@ async def test_06_extension_session_no_cookie_values_logged(caplog):
     for record in caplog.records:
         assert secret_user_token not in record.message, f"Rò rỉ token người dùng trong log: {record.message}"
         assert secret_session_token not in record.message, f"Rò rỉ session token trong log: {record.message}"
+    fuexam_session_store.delete_session(test_cid)
 
 
 @pytest.mark.asyncio
 async def test_07_extension_logout_does_not_call_server():
     """
     7. Đăng xuất ở chế độ extension:
-    - Chỉ xoá file cục bộ
+    - Chỉ xoá phiên trong RAM của client_id
     - KHÔNG được gọi POST /logout/ tới fuexam.me (tránh làm logout trình duyệt thật của user)
     """
-    settings = get_settings()
-    auth_file = settings.DATA_DIR / "auth" / "fuexam_storage_state.json"
-    user_file = settings.DATA_DIR / "auth" / "fuexam_user.json"
+    from backend.app.modules.auth.fuexam_session_store import CLIENT_ID_HEADER, fuexam_session_store
 
-    # Giả lập phiên có auth_source="extension"
-    auth_file.parent.mkdir(parents=True, exist_ok=True)
-    auth_file.write_text(json.dumps({"cookies": [{"name": "xf_user", "value": "test"}]}), encoding="utf-8")
-    user_file.write_text(json.dumps({"username": "Đông Khởi", "auth_source": "extension"}), encoding="utf-8")
+    test_cid = "test-client-ext-07"
+    fuexam_session_store.set_session(
+        test_cid,
+        [{"name": "xf_user", "value": "test"}],
+        username="Đông Khởi",
+        auth_source="extension",
+    )
 
     transport = ASGITransport(app=app)
     with patch("requests.post") as mock_post, patch("requests.get") as mock_get:
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="http://test", headers={CLIENT_ID_HEADER: test_cid}) as client:
             resp = await client.post("/api/auth/fuexam/logout")
             assert resp.status_code == 200
             data = resp.json()
-            assert data["success"] is True
-            assert "không đăng xuất trình duyệt thật" in data["message"]
+            assert data["status"] == "logged_out"
+            assert data["deleted"] is True
 
         # Khẳng định requests.post và requests.get KHÔNG BAO GIỜ bị gọi tới /logout/
         mock_post.assert_not_called()
         mock_get.assert_not_called()
 
-    # File cục bộ đã bị xoá
-    assert not auth_file.exists()
-    assert not user_file.exists()
+    # Phiên trong RAM đã bị xoá
+    assert fuexam_session_store.get_session(test_cid) is None
 
     # Trạng thái trở về logged_out
-    logged_in, status_code, username, auth_source = _check_fuexam_auth_file()
+    logged_in, status_code, username, auth_source = _check_fuexam_auth_file(test_cid)
     assert logged_in is False
     assert status_code == "logged_out"
     assert username is None

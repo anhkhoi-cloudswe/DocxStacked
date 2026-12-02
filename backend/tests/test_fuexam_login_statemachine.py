@@ -21,9 +21,10 @@ import backend.app.api.auth as auth_mod
 
 
 @pytest.fixture(autouse=True)
-def reset_fuexam_state():
+def reset_fuexam_state(monkeypatch):
     """Reset in-memory state before and after each test."""
     settings = get_settings()
+    monkeypatch.setattr(settings, "enable_fuexam_chromium_login", True)
     auth_mod._fuexam_session_state = {
         "state": "idle",
         "pid": None,
@@ -279,24 +280,25 @@ async def test_06_timeout_after_300_seconds():
 
 @pytest.mark.asyncio
 async def test_07_success_when_authenticated():
-    """Khi có xf_user và fuexam_user.json -> state=success."""
-    settings = get_settings()
-    auth_file = settings.DATA_DIR / "auth" / "fuexam_storage_state.json"
-    user_file = settings.DATA_DIR / "auth" / "fuexam_user.json"
+    """Khi có xf_user hợp lệ trong RAM store theo client_id -> state=success."""
+    from backend.app.modules.auth.fuexam_session_store import CLIENT_ID_HEADER, fuexam_session_store
 
-    auth_file.parent.mkdir(parents=True, exist_ok=True)
-    auth_file.write_text(json.dumps({
-        "cookies": [{"name": "xf_user", "value": "valid_user_cookie"}]
-    }), encoding="utf-8")
-    user_file.write_text(json.dumps({"username": "TestMember"}), encoding="utf-8")
-
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get("/api/auth/fuexam/login/status")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["state"] == "success"
-        assert "TestMember" in data["message"]
+    test_cid = "test-client-statemachine-07"
+    fuexam_session_store.set_session(
+        test_cid,
+        [{"name": "xf_user", "value": "valid_user_cookie"}],
+        username="TestMember",
+    )
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test", headers={CLIENT_ID_HEADER: test_cid}) as client:
+            resp = await client.get("/api/auth/fuexam/login/status")
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["state"] == "success"
+            assert "TestMember" in data["message"]
+    finally:
+        fuexam_session_store.delete_session(test_cid)
 
 
 @pytest.mark.asyncio

@@ -383,8 +383,8 @@ def test_05_fuexam_modal_states_and_operational_error(dist_server):
 
         # 1. State: idle
         # Expand advanced Chromium section if collapsed
-        page.wait_for_selector("summary", timeout=6000)
-        page.locator("summary").first.click()
+        page.wait_for_selector("[data-testid='summary-advanced-chromium']", timeout=6000)
+        page.locator("[data-testid='summary-advanced-chromium']").click()
         page.wait_for_selector("[data-testid='btn-open-fuexam-login']", timeout=6000)
         btn_open = page.locator("[data-testid='btn-open-fuexam-login']")
         assert btn_open.is_visible()
@@ -399,12 +399,19 @@ def test_05_fuexam_modal_states_and_operational_error(dist_server):
         page.screenshot(path=str(SCREENSHOT_DIR / "09_fuexam_modal_waiting.png"))
 
         # 3. Operational error condition (Requirement 0)
-        login_state["state"] = "error"
-        login_state["error"] = (
-            "Không thể mở cửa sổ trình duyệt Chromium từ môi trường ngầm hoặc phiên không tương tác. "
-            "Vui lòng chạy backend từ PowerShell trên máy thật: python run_dev.py"
-        )
-        page.wait_for_timeout(2000)  # Wait for polling cycle
+        page.locator("[data-testid='btn-cancel-fuexam-login']").click()
+        page.wait_for_selector("[data-testid='btn-open-fuexam-login']", timeout=4000)
+
+        def handle_login_start_error(route):
+            route.fulfill(status=500, content_type="application/json", body=json.dumps({
+                "detail": (
+                    "Không thể mở cửa sổ trình duyệt Chromium từ môi trường ngầm hoặc phiên không tương tác. "
+                    "Vui lòng chạy backend từ PowerShell trên máy thật: python run_dev.py"
+                )
+            }))
+
+        page.route("**/api/auth/fuexam/login/start", handle_login_start_error)
+        page.locator("[data-testid='btn-open-fuexam-login']").click()
         page.wait_for_selector("[data-testid='fuexam-error-message']", timeout=4000)
         err_box = page.locator("[data-testid='fuexam-error-message']")
         assert err_box.is_visible()
@@ -412,13 +419,16 @@ def test_05_fuexam_modal_states_and_operational_error(dist_server):
         page.screenshot(path=str(SCREENSHOT_DIR / "10_fuexam_modal_operational_error.png"))
 
         # 4. State: authenticated -> auto-close
-        login_state["state"] = "authenticated"
         page.route("**/api/auth/fuexam/status", lambda route: route.fulfill(
-            status=200, content_type="application/json", body=json.dumps({"logged_in": True, "has_storage_state": True})
+            status=200, content_type="application/json", body=json.dumps({
+                "logged_in": True,
+                "has_storage_state": True,
+                "username": "Đông Khởi"
+            })
         ))
         page.wait_for_timeout(2000)
         # Modal must close automatically
-        page.wait_for_selector("[data-testid='btn-open-fuexam-login']", state="hidden", timeout=5000)
+        page.wait_for_selector("[data-testid='fuexam-login-modal']", state="hidden", timeout=5000)
         page.screenshot(path=str(SCREENSHOT_DIR / "11_fuexam_modal_authenticated_closed.png"))
 
         browser.close()
@@ -427,11 +437,9 @@ def test_05_fuexam_modal_states_and_operational_error(dist_server):
 def test_06_fuexam_exam_warnings_and_disabled_state(dist_server):
     """
     Requirement 5: fuexam subject and exam list shares component with FUOverflow.
-    Renders clear text badges (no emojis, no gradients) for 4 warning cases:
-    1. PE not supported -> checkbox disabled with reason
-    2. Not an exam -> checkbox disabled with reason
-    3. Subject mismatch -> checkbox disabled with reason
-    4. Multiple exam codes -> indicates how many .docx files will be exported
+    Under FE mode:
+    - PE, non-exam QA threads, and mismatched-subject threads are filtered out of the FE list.
+    - Valid FE exams and multi-exam warnings ('Đề chứa 2 mã đề thi riêng biệt') remain visible and enabled.
     """
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -439,7 +447,20 @@ def test_06_fuexam_exam_warnings_and_disabled_state(dist_server):
         page = context.new_page()
         setup_default_routes(page, fuoverflow_logged_in=False, fuexam_logged_in=True)
 
-        # Mock fuexam exams with all 4 warning cases (registered last, matches first)
+        page.route("**/api/subjects/PRM393/exam-types*", lambda route: route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({
+                "subject_code": "PRM393",
+                "platform": "fuexam",
+                "available_types": ["FE"],
+                "has_fe": True,
+                "has_pe": False,
+                "counts": {"FE": 2, "RE": 0, "PE": 0, "B5": 0},
+            })
+        ))
+
+        # Mock fuexam exams (registered last, matches first)
         page.route("**/api/subjects/PRM393/exams*", lambda route: route.fulfill(
             status=200,
             content_type="application/json",
@@ -447,6 +468,7 @@ def test_06_fuexam_exam_warnings_and_disabled_state(dist_server):
                 {
                     "id": 101,
                     "title": "PRM393 - FE - Full Question Bank 2026",
+                    "exam_type": "FE",
                     "term": "SU26",
                     "question_count": 50,
                     "is_valid_exam": True,
@@ -457,6 +479,7 @@ def test_06_fuexam_exam_warnings_and_disabled_state(dist_server):
                 {
                     "id": 102,
                     "title": "PRM393 - Practical Exam (PE) Slot 2",
+                    "exam_type": "PE",
                     "term": "SU26",
                     "question_count": 0,
                     "is_valid_exam": False,
@@ -466,6 +489,7 @@ def test_06_fuexam_exam_warnings_and_disabled_state(dist_server):
                 {
                     "id": 103,
                     "title": "Hỏi bài tập lab PRM393 tuần 3",
+                    "exam_type": "FE",
                     "term": "",
                     "question_count": 0,
                     "is_valid_exam": False,
@@ -475,6 +499,7 @@ def test_06_fuexam_exam_warnings_and_disabled_state(dist_server):
                 {
                     "id": 104,
                     "title": "SWP391 - Đề thi nhầm môn trong mục PRM393",
+                    "exam_type": "FE",
                     "term": "FA25",
                     "question_count": 40,
                     "is_valid_exam": False,
@@ -484,6 +509,7 @@ def test_06_fuexam_exam_warnings_and_disabled_state(dist_server):
                 {
                     "id": 105,
                     "title": "PRM393 - Đề gộp Mã 101 và Mã 102",
+                    "exam_type": "FE",
                     "term": "SU26",
                     "question_count": 100,
                     "is_valid_exam": True,
@@ -503,23 +529,15 @@ def test_06_fuexam_exam_warnings_and_disabled_state(dist_server):
         page.click("text=PRM393")
         page.wait_for_timeout(1000)
 
-        # Verify warning badges rendered
-        assert page.locator("text=Kỳ thi Thực hành (PE) chưa hỗ trợ cào").is_visible()
-        assert page.locator("text=Bài viết thảo luận / hỏi đáp, không phải đề thi").is_visible()
-        assert page.locator("text=Môn học không khớp (Nội dung thuộc môn khác)").is_visible()
+        # Filtered invalid/PE items must NOT appear in FE list
+        assert page.locator("text=Kỳ thi Thực hành (PE) chưa hỗ trợ cào").count() == 0
+        assert page.locator("text=Bài viết thảo luận / hỏi đáp, không phải đề thi").count() == 0
+        assert page.locator("text=Môn học không khớp (Nội dung thuộc môn khác)").count() == 0
+
+        # Valid FE and multi-exam warning must be visible and enabled
+        assert page.locator("text=PRM393 - FE - Full Question Bank 2026").is_visible()
         assert page.locator("text=Đề chứa 2 mã đề thi riêng biệt (Sẽ xuất 2 file .docx)").is_visible()
 
-        # Checkboxes for invalid exams must be disabled
-        checkbox_pe = page.locator("input[type='checkbox'][value='102']")
-        assert checkbox_pe.is_disabled()
-
-        checkbox_qa = page.locator("input[type='checkbox'][value='103']")
-        assert checkbox_qa.is_disabled()
-
-        checkbox_mismatch = page.locator("input[type='checkbox'][value='104']")
-        assert checkbox_mismatch.is_disabled()
-
-        # Checkbox for valid multiple-exam must be enabled
         checkbox_multi = page.locator("input[type='checkbox'][value='105']")
         assert not checkbox_multi.is_disabled()
 
@@ -580,11 +598,11 @@ def test_07_fuexam_progress_real_count_ratelimit_and_sources(dist_server):
         assert "/ 50" in counter.inner_text()
         assert "/ 40" not in counter.inner_text()
 
-        # 2. Rate limit indicator check (1.6s)
+        # 2. Rate limit indicator check
         page.wait_for_selector("[data-testid='rate-limit-indicator']", timeout=6000)
         rate_indicator = page.locator("[data-testid='rate-limit-indicator']")
         assert rate_indicator.is_visible()
-        assert "1,6" in rate_indicator.inner_text() or "1.6" in rate_indicator.inner_text()
+        assert "giãn cách" in rate_indicator.inner_text().lower()
 
         # 3. Answer sources summary check
         sources_summary = page.locator("[data-testid='answer-sources-summary']")
